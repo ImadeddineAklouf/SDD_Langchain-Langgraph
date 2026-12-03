@@ -14,6 +14,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from langgraph.types import Command
 
+from . import costs
 from .graph import SUPERVISED, build_graph
 from .llm import PROVIDERS, corrector_rounds, get_corrector_llm, get_fallback_llm, get_guardian_llm, get_llm
 
@@ -106,12 +107,24 @@ def main() -> None:
             "brief": Path(args.brief).read_text(encoding="utf-8"),
             "constitution": Path(args.constitution).read_text(encoding="utf-8") if args.constitution else "",
         }
-    while True:
-        result = graph.invoke(inp, cfg)
-        intr = result.get("__interrupt__")
-        if not intr:
-            break
-        inp = Command(resume=_ask_gate(intr[0].value))
+    # coûts LLM (tokens, appels API, prix) : relevés en direct, puis versés dans l'Excel à chaque pause et à la fin
+    brief_txt = inp["brief"] if inp else ""
+    costs.begin(thread, args.out, costs.run_meta(brief_txt, "supervisé" if args.supervised else "usine"))
+    status = "erreur"
+    try:
+        while True:
+            result = graph.invoke(inp, cfg)
+            intr = result.get("__interrupt__")
+            if not intr:
+                status = "terminé"
+                break
+            status = "en pause"
+            print("\n" + costs.finish(thread, "en pause : décision humaine attendue"))
+            inp = Command(resume=_ask_gate(intr[0].value))
+            status = "erreur"
+    finally:
+        print("\n" + costs.summary_text(thread))
+        print(costs.finish(thread, status))
     print("\nTerminé. Fichiers écrits :", json.dumps(result.get("written", []), ensure_ascii=False))
 
 

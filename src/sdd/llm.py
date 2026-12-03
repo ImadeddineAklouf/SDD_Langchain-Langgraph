@@ -30,6 +30,8 @@ import re
 import threading
 import time
 
+from . import costs
+
 log = logging.getLogger("sdd")
 
 PROVIDERS = ["gemini", "groq", "ollama"]
@@ -452,12 +454,21 @@ def generate(llm, schema, system: str, payload: str, validate, max_retries: int,
             _progress(f"{step} : appel au modèle {label} (essai {attempt}/{max_retries + 1}, "
                       f"délai max {deadline:.0f} s)…")
             t0 = time.monotonic()
+            usage = costs.UsageHandler()  # callback standard : tokens réels renvoyés par le fournisseur
+            status, t_end = "ok", None
             try:
-                out = invoke_with_deadline(chain, {"input": payload, "corrections": corrections}, deadline)
+                out = invoke_with_deadline(chain.with_config(callbacks=[usage]),
+                                           {"input": payload, "corrections": corrections}, deadline)
                 answered = True
                 obj = out if isinstance(out, schema) else schema.model_validate(out)
                 errors = validate(obj)
+                if errors:
+                    status = "rejetée par le validateur"
             except Exception as exc:
+                t_end = time.monotonic()  # durée de l'appel seul, sans l'attente éventuelle qui suit
+                status = ("délai dépassé" if isinstance(exc, CallTimeout) else
+                          "limite par minute" if rate_limit_wait(exc) is not None else
+                          "erreur API" if is_api_error(exc) else "sortie non conforme au schéma")
                 wait = rate_limit_wait(exc)
                 if wait is not None and waits < 6:  # limite par minute : on patiente puis on réessaie
                     waits += 1
@@ -494,6 +505,9 @@ def generate(llm, schema, system: str, payload: str, validate, max_retries: int,
                     raise
                 errors = [f"Sortie non conforme au schéma : {str(exc)[:500]}"]
                 answered = True  # sortie reçue mais invalide : on passe à la correction
+            finally:  # chaque appel API compte, même en échec (tokens, durée, statut ; affiché en direct)
+                _progress(costs.record(usage, step, label, prov, _model_label(model_used),
+                                       (t_end or time.monotonic()) - t0, status))
         _progress(f"{step} : réponse en {time.monotonic() - t0:.0f} s, "
                   + ("valide" if not errors else f"{len(errors)} erreur(s) de validation, correction demandée"))
         if not errors:

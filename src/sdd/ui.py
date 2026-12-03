@@ -82,6 +82,35 @@ def _zip(folder: Path) -> bytes:
     return buf.getvalue()
 
 
+def _costs_panel(thread: str, out: Path, message: str) -> None:
+    """Coûts LLM de la session : totaux, détail par étape et modèle, fichier Excel rempli."""
+    import streamlit as st
+
+    from sdd import costs
+
+    calls = costs.session_calls(thread, out)
+    st.subheader("💰 Coûts LLM de la session")
+    if not calls:
+        st.caption("Aucun appel au modèle pour l'instant.")
+        return
+    t = costs.totals(calls)
+    c = st.columns(5)
+    c[0].metric("Appels API", t["calls"], help=f"{t['failed']} sans réponse (délai, quota, erreur)")
+    c[1].metric("Tokens en entrée", f"{t['input_tokens']:,}".replace(",", " "))
+    c[2].metric("Tokens en sortie", f"{t['output_tokens']:,}".replace(",", " "),
+                help=f"dont {t['reasoning_tokens']} tokens de raisonnement")
+    c[3].metric("Coût si payant", f"{t['cost_usd']:.4f} $" if t["priced"] else "prix inconnu",
+                help="Tokens × prix public du modèle (feuille Tarifs de l'Excel). Offre gratuite : 0 $.")
+    c[4].metric("Temps passé dans le modèle", f"{t['seconds']:.0f} s")
+    with st.expander("Détail par étape et par modèle"):
+        st.dataframe([{"Étape": s["step"], "Fournisseur": s["provider"], "Modèle": s["model"], "Appels": s["calls"],
+                       "Sans réponse": s["failed"], "Tokens entrée": s["input_tokens"],
+                       "Tokens sortie": s["output_tokens"], "Coût si payant ($)": round(s["cost_usd"], 6)}
+                      for s in costs.by_step(calls)], hide_index=True)
+    if message:
+        st.caption(message)
+
+
 # --------------------------------------------------------------------------- #
 def render() -> None:
     import streamlit as st
@@ -102,6 +131,7 @@ def render() -> None:
     ss.setdefault("pending", None)    # charge utile de l'interrupt en attente
     ss.setdefault("finished", False)
     ss.setdefault("error", None)
+    ss.setdefault("cost_msg", "")
 
     @st.cache_data(ttl=600, show_spinner=False)
     def _models_or_raise(_key):
@@ -210,6 +240,9 @@ def render() -> None:
             os.environ["SDD_CORRECTOR_ROUNDS"] = str(st.number_input("Tours du Correcteur avant de vous solliciter",
                                                                       1, 5, int(os.getenv("SDD_CORRECTOR_ROUNDS", "2"))))
         st.divider()
+        from sdd.costs import archi, xlsx_path
+
+        st.caption(f"💰 Coûts versés dans l'Excel ({archi()}) : `{xlsx_path() or 'désactivé'}`")
         st.subheader("Reprendre une session")
         old = st.text_input("Identifiant de session", placeholder="ex. 3f9a1c2b")
         if st.button("Reprendre", disabled=not old):
@@ -270,18 +303,29 @@ def render() -> None:
 
     def run(inp, label: str) -> None:
         graph = _graph(ss.thread, max_retries, require_tests, factory)
+        from sdd import costs
+
+        # coûts LLM : chaque appel est relevé (tokens réels, durée, prix), puis versé dans l'Excel à la pause/fin
+        costs.begin(ss.thread, ROOT_OUT / ss.thread,
+                    costs.run_meta(inp.get("brief", "") if isinstance(inp, dict) else "", "usine" if factory else "supervisé"))
+        run_status = "erreur"
         with st.status(label, expanded=True) as status:
             live = status.empty()  # progression en direct : appel au modèle en cours, durée, validation
+            money = status.empty()  # coût en direct : tokens du dernier appel et cumul de la session
             draw_steps(running=True)
 
             def on_progress(msg: str) -> None:
-                live.caption("⏳ " + msg)
+                if msg.startswith("💰"):
+                    money.caption(msg)
+                else:
+                    live.caption("⏳ " + msg)
 
             try:
                 ss.pending = advance(graph, inp, _cfg(ss.thread), on_update(status), on_progress)
                 live.empty()
                 ss.finished = ss.pending is None
                 ss.error = None
+                run_status = "terminé" if ss.finished else "en pause : décision humaine attendue"
                 status.update(label="Point de contrôle : à vous de décider" if ss.pending else "Workflow terminé", state="complete")
             except Exception as exc:  # erreur API (clé, modèle, quota, réseau) : la session reste reprenable
                 from sdd.llm import explain_error
@@ -291,7 +335,10 @@ def render() -> None:
                 # le graphe n'est plus en pause : on n'affiche plus l'ancienne boîte d'alertes (bug : les mêmes
                 # questions réapparaissaient et une 2e saisie partait vers un graphe qui n'attendait rien)
                 ss.pending = current_pending(graph, _cfg(ss.thread))
+                run_status = f"erreur : {type(exc).__name__}"
                 status.update(label="Erreur", state="error")
+            finally:
+                ss.cost_msg = costs.finish(ss.thread, run_status)
         st.rerun()
 
     def run_resume(review: dict, label: str) -> None:
@@ -388,8 +435,9 @@ def render() -> None:
     else:
         st.success(f"Workflow terminé (ou arrêté à votre demande). Fichiers produits dans `{ROOT_OUT / ss.thread}`.")
 
-    # ------------------------------ 3. journal + artefacts ------------------------------
+    # ------------------------------ 3. coûts LLM, journal, artefacts ------------------------------
     out = ROOT_OUT / ss.thread
+    _costs_panel(ss.thread, out, ss.cost_msg)
     with st.expander("Journal des étapes", expanded=False):
         for node, msg in ss.log:
             st.write(f"**{node}** — {msg}")

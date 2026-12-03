@@ -106,7 +106,26 @@ sdd examples/brief.md --constitution examples/constitution.md --require-tests
 sdd examples/brief.md --supervised      # pause à chaque étape, pas seulement sur alerte
 sdd examples/brief.md --no-semantic     # Gardien 100 % déterministe (aucun appel LLM de contrôle)
 sdd examples/brief.md --provider groq   # changer de fournisseur ponctuellement
-python -m pytest                  # 42 tests hors ligne avec un faux LLM (dont les briefs piégés du Gardien)
+python -m pytest                  # tests hors ligne avec un faux LLM (dont les briefs piégés du Gardien)
 ```
+
+### Coûts LLM : tokens, appels API, prix (rempli automatiquement)
+
+Chaque appel au modèle est mesuré par un callback LangChain standard qui lit `usage_metadata` (tokens réels
+renvoyés par le fournisseur, raisonnement compris), y compris les appels en échec (délai, quota, erreur API).
+
+- **En direct** : une ligne 💰 après chaque appel (terminal et interface), avec le cumul de la session ; dans
+  l'interface, un panneau « Coûts LLM de la session » (totaux et détail par étape et par modèle).
+- **Relevés bruts** : `couts-<session>.jsonl` dans le dossier de la session (écrit au fil de l'eau).
+- **Excel** : à chaque pause, fin ou erreur du workflow, la session est versée (sans doublon) dans
+  `SDD_COSTS_XLSX` (défaut : `~/Documents/SDD_Langchain/couts-et-comparaison/couts-sdd.xlsx` si ce dossier
+  existe, sinon `out/couts-sdd.xlsx`). Feuilles : `Comparaison` (une ligne par architecture), puis pour
+  l'architecture `SDD_ARCHI` (défaut `archi-0`) : `runs` (une ligne par session), `étapes` (par étape et modèle),
+  `appels` (chaque appel API), et `Tarifs` (prix payants par million de tokens, modifiables : les formules de
+  coût s'y réfèrent et vos corrections sont conservées). Coût réel en offre gratuite : 0 $.
+- Si l'Excel était ouvert au moment de l'écriture, rien n'est perdu : `sdd-costs out/` reverse toutes les
+  sessions trouvées.
+- Limite : les nouveaux essais faits en interne par le client Google (`max_retries`) ne sont pas visibles ;
+  un appel abandonné pour délai dépassé est compté sans tokens (le fournisseur peut l'avoir facturé).
 
 Le code généré est exécuté par pytest : à lancer de préférence dans un environnement isolé.
