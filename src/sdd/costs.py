@@ -145,7 +145,9 @@ def run_meta(brief: str = "", mode: str = "") -> dict:
     """Configuration du run (fournisseur, modèles des 3 agents, mode), recopiée dans l'Excel."""
     from . import llm
 
-    first = next((ln.strip("# ").strip() for ln in brief.splitlines() if ln.strip()), "")
+    lines = [ln.strip() for ln in brief.splitlines() if ln.strip()]
+    # 1re phrase utile : on saute les titres Markdown (« ## Énoncé ») s'il y a du texte après
+    first = next((ln for ln in lines if not ln.startswith("#")), lines[0].strip("# ") if lines else "")
     return {"brief": first[:120], "provider": llm.provider(), "model": llm.model_name(),
             "fallback": llm.fallback_label() or "(aucun)",
             "guardian_model": (llm.guardian_name() if llm.guardian_semantic_enabled() else "(déterministe seul)"),
