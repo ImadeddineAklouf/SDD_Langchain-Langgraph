@@ -166,7 +166,7 @@ def environment_problem(output: str, ws: Path) -> str | None:
             f"dans {venv_dir()} ou vérifiez SDD_TEST_INSTALL, puis reprenez : les tests seront relancés.")
 
 
-_PORT = re.compile(r"(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{2,5})|port\s*=\s*(\d{2,5})")
+_PORT = re.compile(r"(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::|[\"']\s*,\s*)(\d{2,5})|port\s*=\s*(\d{2,5})")
 
 
 def ports_used(ws: Path) -> list[int]:
