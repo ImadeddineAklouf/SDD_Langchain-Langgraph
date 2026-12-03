@@ -196,23 +196,42 @@ def _read_workspace(ws: Path) -> dict[str, str]:
     }
 
 
-def run_tests(ws: Path, timeout: int = 120) -> dict:
-    """Exécute pytest dans le workspace. Déterministe côté pipeline : seul le code testé varie."""
+def run_tests(ws: Path, timeout: int | None = None) -> dict:
+    """Exécute pytest dans le workspace. Déterministe côté pipeline : seul le code testé varie.
+
+    Les dépendances du code généré sont d'abord installées dans un environnement de test isolé (testenv) ;
+    un module manquant connu ou une installation impossible est un problème d'ENVIRONNEMENT (clé env_error) :
+    il n'est pas envoyé au modèle comme un bug à corriger."""
+    from . import testenv
+    from .llm import _progress
+
     has_tests = any(is_test_file(f) and f.rsplit("/", 1)[-1].startswith("test_") for f in _read_workspace(ws))
     if not has_tests:
         return {"passed": True, "ran": False, "output": "Aucun fichier de test dans le workspace."}
+    timeout = timeout or int(os.getenv("SDD_TEST_TIMEOUT", "300"))
+    python, env_error = testenv.ensure(ws, _progress)
+    if env_error:
+        return {"passed": False, "ran": False, "output": env_error, "env_error": env_error}
     env = {**os.environ, "PYTHONPATH": f"{ws}{os.pathsep}{ws / 'src'}", "PYTHONDONTWRITEBYTECODE": "1"}
-    try:
-        p = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--no-header"],
-            cwd=ws, env=env, capture_output=True, text=True, timeout=timeout,
-        )
-        out = (p.stdout + p.stderr)[-6000:]
-        if p.returncode == 5:  # code pytest « aucun test collecté »
-            return {"passed": True, "ran": False, "output": out}
-        return {"passed": p.returncode == 0, "ran": True, "output": out}
-    except subprocess.TimeoutExpired:
-        return {"passed": False, "ran": True, "output": f"Délai dépassé ({timeout}s)."}
+    env.pop("VIRTUAL_ENV", None)
+    if busy := testenv.busy_ports(ws):  # port déjà pris AVANT les tests : ni le code ni le modèle n'y peuvent rien
+        msg = (f"Port(s) {', '.join(map(str, busy))} déjà occupé(s) par un autre programme (serveur resté ouvert ?) : "
+               f"les tests ne peuvent pas démarrer l'application. Arrêtez-le (macOS/Linux : "
+               f"`lsof -ti :{busy[0]} | xargs kill`), puis reprenez.")
+        return {"passed": False, "ran": False, "output": msg, "env_error": msg}
+    _progress("Tests : exécution de pytest sur le code généré…")
+    # groupe de processus dédié : tout ce que les tests démarrent (serveur…) est arrêté à la fin
+    code, out = testenv.run_isolated([python, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--no-header"],
+                                     ws, env, timeout)
+    out = out[-6000:]
+    if code is None:
+        return {"passed": False, "ran": True, "output": f"Délai dépassé ({timeout}s).\n{out}"}
+    if code == 5:  # code pytest « aucun test collecté »
+        return {"passed": True, "ran": False, "output": out}
+    res = {"passed": code == 0, "ran": True, "output": out}
+    if code != 0 and (problem := testenv.environment_problem(out, ws)):
+        res["env_error"] = problem
+    return res
 
 
 # --------------------------------------------------------------------------- #
@@ -555,6 +574,8 @@ def build_graph(
         return "implement" if state["current"] < len(state["task_order"]) else "verify"
 
     def route_verify(state: SDDState):
+        if state["verify"].get("env_error"):  # environnement, pas code : le modèle n'y peut rien -> Gardien
+            return "guardian"
         if not state["verify"]["passed"] and state.get("fix_attempts", 0) < max_fix_attempts:
             return "fix"
         return "guardian"
@@ -588,6 +609,6 @@ def build_graph(
                             ["corrector", "gate", "plan", "tasks", "implement", "apply_impl", END])
     g.add_edge("corrector", "guardian")
     g.add_conditional_edges("gate", route_gate,
-                            ["gate", "specify", "plan", "tasks", "implement", "apply_impl", "fix", END])
+                            ["gate", "specify", "plan", "tasks", "implement", "apply_impl", "fix", "verify", END])
     g.add_conditional_edges("apply_impl", route_apply, ["implement", "verify"])
     return g.compile(checkpointer=checkpointer)

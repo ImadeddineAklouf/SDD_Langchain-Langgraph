@@ -34,7 +34,7 @@ from .validators import _norm, validate_implementation, validate_plan, validate_
 
 STAGES = ["spec", "plan", "analyze", "impl", "verify"]
 # Ordre des nœuds producteurs : à la reprise, on relance le plus en amont des nœuds concernés.
-REDO_ORDER = ["specify", "plan", "tasks", "implement", "fix"]
+REDO_ORDER = ["specify", "plan", "tasks", "implement", "fix", "verify"]
 DEFAULT_REDO = {"spec": "specify", "plan": "plan", "analyze": "tasks", "impl": "implement", "verify": "fix"}
 SEMANTIC_STAGES = {"spec", "plan", "analyze"}
 SEVERITY_RANK = {"blocking": 0, "warning": 1, "info": 2}
@@ -239,7 +239,11 @@ def check_impl(a: dict, require_tests: bool = False) -> list[dict]:
 def check_verify(a: dict, require_tests: bool = False) -> list[dict]:
     v = a.get("verify") or {}
     alerts = []
-    if not v.get("passed", False):
+    if v.get("env_error"):
+        alerts.append(make_alert("ENVIRONNEMENT_TESTS", "blocking", "verify",
+                                 f"Les tests n'ont pas pu s'exécuter : problème d'environnement, pas de code. "
+                                 f"{v['env_error']}", [], "verify", key="tests-env"))
+    elif not v.get("passed", False):
         tail = "\n".join((v.get("output") or "").strip().splitlines()[-6:])
         alerts.append(make_alert("TESTS_EN_ECHEC", "blocking", "verify",
                                  f"Les tests échouent malgré les corrections automatiques :\n{tail}", [], "fix",

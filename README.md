@@ -128,4 +128,12 @@ renvoyés par le fournisseur, raisonnement compris), y compris les appels en éc
 - Limite : les nouveaux essais faits en interne par le client Google (`max_retries`) ne sont pas visibles ;
   un appel abandonné pour délai dépassé est compté sans tokens (le fournisseur peut l'avoir facturé).
 
-Le code généré est exécuté par pytest : à lancer de préférence dans un environnement isolé.
+Le code généré est exécuté par pytest dans un **environnement de test isolé** (`SDD_TEST_VENV`, défaut
+`~/.cache/sdd-pipeline/venv-tests`, réutilisé d'un run à l'autre) : avant les tests, les dépendances déclarées
+(`requirements.txt` du workspace) et les bibliothèques connues importées par le code (FastAPI, httpx, Playwright…,
+liste fermée : un nom inconnu n'est jamais installé) y sont installées, ainsi que Chromium si les tests utilisent
+Playwright. pytest tourne dans son propre groupe de processus : tout serveur démarré par les tests est arrêté à la
+fin, le port est libéré pour l'essai suivant. Un module connu introuvable, une installation impossible ou un port
+déjà occupé avant les tests donnent l'alerte `ENVIRONNEMENT_TESTS` (problème d'environnement) au lieu d'être
+envoyés au modèle comme un bug de code ; « Corriger et reprendre » relance alors les tests. `SDD_TEST_INSTALL=0`
+désactive l'installation, `SDD_TEST_TIMEOUT` (300 s) borne la durée des tests.
