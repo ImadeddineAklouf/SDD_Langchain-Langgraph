@@ -145,7 +145,8 @@ def test_semantic_warning_can_be_acknowledged_in_the_full_graph(tmp_path):
                        Implementation(task_id="T-002", files=[{"path": "todo/cli.py", "content": "# cli\n"}])]})
     warn = SemanticReview(findings=[{"kind": "hors_perimetre", "severity": "warning", "refs": ["PLN-002"],
                                      "message": "PLN-002 décrit une CLI alors que le brief ne parle pas d'interface."}])
-    auditor = FakeLLM({"SemanticReview": [SemanticReview(), warn, warn]})
+    # spec, plan, analyse, puis le code des 2 tâches (impl) : rien à signaler sur le code
+    auditor = FakeLLM({"SemanticReview": [SemanticReview(), warn, warn, SemanticReview(), SemanticReview()]})
     g = build_graph(llm, tmp_path, checkpointer=MemorySaver(), guardian_llm=auditor)
     cfg = {"configurable": {"thread_id": "s"}}
     res = g.invoke({"brief": BRIEF, "constitution": CONSTITUTION}, cfg)
@@ -181,3 +182,30 @@ def test_semantic_guardian_uses_backup_model_when_its_model_is_out_of_quota():
     backup = M("gemini-3.5-flash", SemanticReview(findings=[]))
     alerts = semantic_alerts(dead, "spec", a, 0, fallback_llm=backup)
     assert not any(x["code"] == "GARDIEN_SEMANTIQUE_INDISPONIBLE" for x in alerts)
+
+
+def test_semantic_guardian_reads_the_code_at_impl_and_sends_it_back_to_implement():
+    """Le Gardien relit le code et les tests de la tâche (un test qui contredit un scénario est bloquant)."""
+    from sdd.guardian import semantic_alerts
+
+    seen = {}
+
+    class Auditor:
+        def with_structured_output(self, schema, **_kw):
+            from langchain_core.runnables import RunnableLambda
+
+            def run(messages):
+                seen["prompt"] = str(messages)
+                return SemanticReview(findings=[{"kind": "contradiction", "severity": "blocking", "refs": ["T-001"],
+                                                 "message": "Le test attend 15,5 alors que le scénario donne 18."}])
+            return RunnableLambda(run)
+
+    a = {"sources": [{"id": "B-001", "text": "Alors son solde est de 18 jours", "origin": "brief"}],
+         "spec": {"requirements": []},
+         "tasks": {"tasks": [{"id": "T-001", "title": "t", "description": "d", "requirement_ids": [],
+                              "files": ["tests/test_x.py"]}]},
+         "impl": {"task_id": "T-001", "files": [{"path": "tests/test_x.py", "content": "assert solde == 15.5"}]},
+         "task_id": "T-001"}
+    alerts = semantic_alerts(Auditor(), "impl", a, 0)
+    assert "assert solde == 15.5" in seen["prompt"] and "CODE PRODUIT" in seen["prompt"]
+    assert [(x["code"], x["severity"], x["redo"]) for x in alerts] == [("SEMANTIQUE_CONTRADICTION", "blocking", "implement")]

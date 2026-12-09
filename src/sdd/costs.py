@@ -789,8 +789,9 @@ def _readme(wb, data: dict, st) -> None:
     ws.column_dimensions["A"].width = 120
 
 
-def update_excel(path: str | Path, jsonl: str | Path | None = None) -> Path:
-    """Verse la session de `jsonl` (si donné) dans le classeur, puis le régénère en entier. Idempotent."""
+def update_excel(path: str | Path, jsonl: str | Path | None = None, drop: set[str] | None = None) -> Path:
+    """Verse la session de `jsonl` (si donné) dans le classeur, retire les sessions de `drop`, puis le régénère en
+    entier. Idempotent."""
     from openpyxl import Workbook, load_workbook
 
     path = Path(path)
@@ -815,6 +816,9 @@ def update_excel(path: str | Path, jsonl: str | Path | None = None) -> Path:
                                           else ("oui" if run["Statut"] == "terminé" else "non"))
         for kind, new in (("runs", [run]), ("étapes", steps), ("appels", calls)):
             d[kind] = [r for r in d[kind] if str(r.get("Session")) != session] + new
+    for d in data.values():  # sessions retirées à la demande (run arrêté, réglage différent…)
+        for kind in KINDS:
+            d[kind] = [r for r in d[kind] if str(r.get("Session")) not in (drop or set())]
     # coûts recalculés avec les prix courants ; numéros de run par (architecture, cas)
     for a, d in data.items():
         for kind in ("appels", "étapes"):
@@ -881,6 +885,8 @@ def main() -> None:
     ap.add_argument("--qualite", type=float, help="Note qualité de l'output, sur 10")
     ap.add_argument("--gardien", type=float, help="Note du Gardien, sur 10")
     ap.add_argument("--commentaire", default="")
+    ap.add_argument("--retirer", nargs="+", metavar="SESSION", default=None,
+                    help="Retirer ces sessions de l'Excel (runs, étapes, appels)")
     ap.add_argument("--detail-qualite", default="")
     ap.add_argument("--detail-gardien", default="")
     args = ap.parse_args()
@@ -898,7 +904,10 @@ def main() -> None:
     for f in sorted(files):
         update_excel(path, f)
         print(f"✔ {f}")
-    if not files:
+    if args.retirer:
+        update_excel(path, drop=set(args.retirer))
+        print(f"Session(s) retirée(s) : {', '.join(args.retirer)}")
+    elif not files:
         update_excel(path)
     print(f"{len(files)} session(s) versée(s) ; classeur régénéré : {path}")
 

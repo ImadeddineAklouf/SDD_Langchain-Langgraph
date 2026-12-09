@@ -376,7 +376,13 @@ def build_graph(
         reqs = [r for r in state["spec"]["requirements"] if r["id"] in task.requirement_ids]
         items = [i for i in state["plan"]["items"] if i["id"] in task.plan_item_ids]
         human = [s for s in state["sources"] if s["origin"] in ("feedback", "answer")]
+        # version précédente de la même tâche refusée : le Gardien dit ce qu'il faut corriger
+        previous = state.get("impl") or {}
+        guardian_notes = ([a["message"] for a in state.get("alerts", []) if a["severity"] != "info"]
+                          if state.get("stage") == "impl" and previous.get("task_id") == tid else [])
         payload = (
+            (f"ALERTES DU GARDIEN SUR TA VERSION PRÉCÉDENTE (à corriger) :\n{_dump(guardian_notes)}\n\n"
+             if guardian_notes else "") +
             f"TÂCHE :\n{task.model_dump_json()}\n\nEXIGENCES :\n{_dump(reqs)}\n\n"
             f"ÉLÉMENTS DU PLAN :\n{_dump(items)}\n\n"
             f"CHOIX TECHNIQUES :\n{_dump(state['plan'].get('tech_choices', []))}\n\n"

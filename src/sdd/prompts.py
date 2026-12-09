@@ -31,6 +31,13 @@ qui empêcheraient de planifier sans faire de supposition (comportement, donnée
   dont la réponse se déduit d'une source answer.
 - Ne pose que les questions dont la réponse est INDISPENSABLE pour planifier ; pas de détails de présentation
   que les sources ne mentionnent pas.
+- Cherche en priorité :
+  * un document, fichier ou identifiant que les sources citent ou exigent mais qui n'est pas fourni ;
+  * un scénario dont une donnée d'entrée nécessaire au résultat attendu manque (date, paramètre, état initial),
+    ou dont les chiffres ne se déduisent pas des données de départ ;
+  * une règle de calcul incomplète : arrondi ou précision d'un résultat chiffré, bornes incluses ou non ;
+  * un cas d'erreur ou un message dont le texte exact n'est pas donné ;
+  * une demande du brief qui contredit la constitution.
 - Si rien n'est ambigu, renvoie une liste vide.
 """
 
@@ -87,6 +94,17 @@ Règles :
 4. Pas de constat de style, de reformulation ou de préférence personnelle.
 5. Si tout est cohérent, renvoie une liste vide. Ne cherche pas à trouver quelque chose à tout prix.
 6. Messages en français, courts et factuels.
+
+À l'étape impl, tu reçois aussi le CODE PRODUIT PAR LA TÂCHE (code et tests). Vérifie alors, en citant la tâche
+(T-xxx) et la source concernée :
+- contradiction (blocking) : le code ou un test enfreint une règle de la constitution qui s'applique à ces fichiers
+  (stack, chemins d'API, nommage des tests, identifiants ou repères exigés, ce qui est hors cadre) ;
+- contradiction (blocking) : un test qui reprend un scénario du brief n'utilise pas les mêmes données d'entrée ou
+  n'attend pas le même résultat que ce scénario (un test faux ne peut pas être corrigé ensuite : les tests sont
+  l'oracle) ;
+- hors_perimetre (blocking) : un message affiché, une règle ou une valeur métier du code ne figure dans aucune
+  source ni réponse humaine (invention).
+Ne signale pas ce qu'une autre tâche du plan doit encore produire.
 """
 
 

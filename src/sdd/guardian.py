@@ -36,7 +36,8 @@ STAGES = ["spec", "plan", "analyze", "impl", "verify"]
 # Ordre des nœuds producteurs : à la reprise, on relance le plus en amont des nœuds concernés.
 REDO_ORDER = ["specify", "plan", "tasks", "implement", "fix", "verify"]
 DEFAULT_REDO = {"spec": "specify", "plan": "plan", "analyze": "tasks", "impl": "implement", "verify": "fix"}
-SEMANTIC_STAGES = {"spec", "plan", "analyze"}
+SEMANTIC_STAGES = {"spec", "plan", "analyze", "impl"}  # impl : le Gardien relit aussi le code et les tests produits
+CODE_LIMIT = 15000  # caractères de code montrés au Gardien par tâche (au-delà : tronqué, et signalé)
 SEVERITY_RANK = {"blocking": 0, "warning": 1, "info": 2}
 
 # Fichiers de données : leur nom et leur format sont des choix fonctionnels, ils doivent venir d'une source.
@@ -294,6 +295,18 @@ def semantic_alerts(llm, stage: str, a: dict, max_retries: int = 1, fallback_llm
             [{k: t[k] for k in ("id", "title", "description", "requirement_ids", "plan_item_ids", "files")}
              for t in a["tasks"]["tasks"]], ensure_ascii=False, separators=(",", ":")))
 
+    if stage == "impl":
+        impl = a.get("impl") or {}
+        tid = impl.get("task_id") or a.get("task_id")
+        task = next((t for t in (a.get("tasks") or {}).get("tasks", []) if t["id"] == tid), None)
+        if task:
+            parts.append("TÂCHE :\n" + json.dumps({k: task[k] for k in ("id", "title", "description", "requirement_ids",
+                                                                       "files")}, ensure_ascii=False))
+        code = "\n\n".join(f"--- {f['path']} ---\n{f['content']}" for f in impl.get("files", []))
+        if len(code) > CODE_LIMIT:
+            code = code[:CODE_LIMIT] + "\n[… code tronqué pour le contrôle …]"
+        parts.append("CODE PRODUIT PAR LA TÂCHE (à contrôler, étape impl) :\n" + code)
+
     def validate(r: SemanticReview) -> list[str]:
         return [f"Constat {i}: id inexistant '{x}' (ids valides uniquement)."
                 for i, f in enumerate(r.findings, 1) for x in f.refs if x not in known]
@@ -309,8 +322,9 @@ def semantic_alerts(llm, stage: str, a: dict, max_retries: int = 1, fallback_llm
     for f in review.findings:
         if not f.refs or any(x not in known for x in f.refs):
             continue  # un constat qui cite un id inventé est écarté : le Gardien n'invente pas non plus
-        out.append(make_alert(f"SEMANTIQUE_{f.kind.upper()}", f.severity, stage, f.message, f.refs,
-                              _redo_for_refs(f.refs, stage), origin="sémantique"))
+        redo = "implement" if stage == "impl" else _redo_for_refs(f.refs, stage)  # le code se corrige en le refaisant
+        out.append(make_alert(f"SEMANTIQUE_{f.kind.upper()}", f.severity, stage, f.message, f.refs, redo,
+                              origin="sémantique"))
     return out
 
 
