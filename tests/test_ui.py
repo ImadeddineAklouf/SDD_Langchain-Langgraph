@@ -68,7 +68,7 @@ def _app(tmp_path, monkeypatch, llm):
     monkeypatch.setattr(sdd.llm, "get_fallback_llm", lambda: None)
     monkeypatch.setattr(sdd.llm, "get_guardian_llm", lambda: None)
     monkeypatch.setattr(sdd.llm, "ollama_models", lambda: ["qwen3:14b"])
-    monkeypatch.setattr(sdd.llm, "gemini_models", lambda: ["gemini-2.5-flash", "gemini-3.8-flash", "gemini-3.8-flash-lite"])
+    monkeypatch.setattr(sdd.llm, "gemini_models", lambda: ["gemini-2.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"])
     for v in ("SDD_PROVIDER", "SDD_MODEL", "SDD_GUARDIAN_MODEL", "SDD_GUARDIAN_SEMANTIC"):
         monkeypatch.delenv(v, raising=False)
     monkeypatch.setenv("GOOGLE_API_KEY", "test")
@@ -94,7 +94,7 @@ def test_streamlit_factory_mode_runs_without_pause(tmp_path, monkeypatch):
     at = _app(tmp_path, monkeypatch, scripted_llm())
     assert not at.exception
     # modèle choisi dans la liste réelle des modèles de la clé
-    assert at.selectbox[0].value == "gemini" and at.selectbox[1].value == "gemini-3.8-flash"
+    assert at.selectbox[0].value == "gemini" and at.selectbox[1].value == "gemini-3.5-flash-lite"
     assert at.selectbox[2].value == "(aucun)"
     assert at.selectbox[3].value == "(même modèle)"  # modèle du Gardien
     assert not at.sidebar.warning  # clé présente, modèle disponible : rien à signaler

@@ -36,7 +36,9 @@ log = logging.getLogger("sdd")
 
 PROVIDERS = ["gemini", "groq", "ollama"]
 DEFAULTS = {
-    "gemini": "gemini-3.8-flash",  # modèle recommandé par l'API (gemini-2.5-flash est fermé aux nouveaux comptes)
+    # réglage de référence des tests (9 déc. 2026) : les modèles « flash » gratuits sont limités à 20 requêtes par
+    # jour, alors qu'un run complet en demande 20 à 80 ; flash-lite permet au moins un run complet par jour
+    "gemini": "gemini-3.5-flash-lite",
     "groq": "openai/gpt-oss-120b",
     "ollama": "qwen3:14b",
 }

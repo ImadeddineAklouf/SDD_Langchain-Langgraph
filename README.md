@@ -64,7 +64,7 @@ Usage standard de LangGraph : `StateGraph`, arêtes conditionnelles, sous-graphe
 
 ## Modèle : Gemini (gratuit) par défaut
 
-Par défaut **Google Gemini `gemini-3.8-flash`** via l'API gratuite (clé sur https://aistudio.google.com/apikey).
+Par défaut **Google Gemini `gemini-3.5-flash-lite`** (Gardien identique, secours `gemini-3.1-flash-lite`) via l'API gratuite : les modèles « flash » gratuits sont limités à 20 requêtes par jour, trop peu pour un run complet (clé sur https://aistudio.google.com/apikey).
 Rien ne tourne sur votre machine. Les modèles ouverts dépendent du compte (`gemini-2.5-flash` est fermé aux
 nouveaux comptes) : la barre latérale de l'UI liste ceux **réellement disponibles pour votre clé** et permet de
 choisir le modèle principal et un modèle de secours (même clé, quota séparé). Si `GROQ_API_KEY` est aussi

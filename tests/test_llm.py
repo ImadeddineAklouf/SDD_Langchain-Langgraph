@@ -19,7 +19,7 @@ def test_gemini_is_default_provider(monkeypatch):
     m = llm.get_llm()
     assert isinstance(m, ChatGoogleGenerativeAI)
     # Gemini 3 : température 1.0 recommandée par Google (en dessous : boucles, délai dépassé)
-    assert (m.model, m.temperature, m.seed) == ("gemini-3.8-flash", 1.0, 42)
+    assert (m.model, m.temperature, m.seed) == ("gemini-3.5-flash-lite", 1.0, 42)
     assert m.max_output_tokens == 16384
     assert llm.fallback_label() == "groq/openai/gpt-oss-120b"  # clé Groq présente : secours chez Groq
     monkeypatch.setenv("SDD_FALLBACK_MODEL", "gemini-3.8-flash-lite")
