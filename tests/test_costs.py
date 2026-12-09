@@ -114,19 +114,71 @@ def test_excel_is_filled_and_updated_without_duplicates(tmp_path, monkeypatch):
     costs.record(u2, "Plan", "principal (unknown-model)", "gemini", "unknown-model", 1.0, "ok")
     costs.finish("e1", "terminé")
 
+    costs.outcome("e1", {"audit": [{"type": "contrôle", "alerts": [{"id": "A1", "severity": "warning"}]},
+                                    {"type": "décision", "answers": {"Q-001": "oui"}, "refused": None},
+                                    {"type": "correcteur"}],
+                          "verify": {"passed": True, "ran": True, "output": "..\n2 passed in 0.1s"},
+                          "spec": {"requirements": [1, 2]}, "tasks": {"tasks": [1]}, "written": ["a.py"]})
+    costs.finish("e1", "terminé")
+
     wb = load_workbook(xlsx)
-    assert wb.sheetnames == ["Comparaison", "archi-0 runs", "archi-0 étapes", "archi-0 appels", "Tarifs"]
+    assert wb.sheetnames == ["Lisez-moi", "Synthèse", "Comparaison", "archi-0 runs", "archi-0 étapes",
+                             "archi-0 appels", "Tarifs"]
     runs = list(wb["archi-0 runs"].iter_rows(min_row=2, values_only=True))
     assert len(runs) == 1  # une seule ligne par session, mise à jour
     r = dict(zip(costs.RUN_COLS, runs[0]))
     assert (r["Statut"], r["Brief"], r["Appels API"], r["Tokens entrée"], r["Tokens total"]) == \
         ("terminé", "Charge des équipes", 2, 4010, 4815)
-    assert str(r["Coût si payant ($)"]).startswith("=SUMIFS(")
+    assert r["Coût si payant ($)"] == "prix inconnu"  # un des modèles n'a pas de prix
+    assert (r["Compté dans la synthèse"], r["Run n°"], r["Cas de test"]) == ("oui", 1, "Autre")
+    assert (r["Interventions humaines"], r["Questions répondues"], r["Alertes Gardien"], r["Tours Correcteur"],
+            r["Tests"], r["Tests réussis"]) == (1, 1, 1, 1, "OK", 2)
     assert len(list(wb["archi-0 appels"].iter_rows(min_row=2))) == 2
     tarifs = {row[0]: row[1] for row in wb["Tarifs"].iter_rows(min_row=2, values_only=True)}
     assert tarifs["gemini-3.5-flash"] == 9.0 and "unknown-model" in tarifs
-    cmp_rows = {row[0]: row for row in wb["Comparaison"].iter_rows(min_row=2, values_only=True)}
-    assert cmp_rows["archi-0"][2].startswith("=COUNTA") and cmp_rows["archi-1"][2] == "pas encore testée"
+    calls = list(wb["archi-0 appels"].iter_rows(min_row=2, values_only=True))
+    assert calls[0][-1] == round(4000 / 1e6 * 9.0 + 800 / 1e6 * 3.75, 6)  # prix corrigé à la main utilisé
+
+    # le prix manquant est complété à la main, puis `sdd-costs` sans argument recalcule tout
+    wb = load_workbook(xlsx)
+    for row in wb["Tarifs"].iter_rows(min_row=2):
+        if row[0].value == "unknown-model":
+            row[1].value, row[2].value = 1.0, 1.0
+    wb.save(xlsx)
+    costs.update_excel(xlsx)
+    wb = load_workbook(xlsx)
+    r = dict(zip(costs.RUN_COLS, next(wb["archi-0 runs"].iter_rows(min_row=2, values_only=True))))
+    assert r["Coût si payant ($)"] == round(4000 / 1e6 * 9.0 + 800 / 1e6 * 3.75 + 15 / 1e6, 6)
+    syn = [row for row in wb["Synthèse"].iter_rows(min_row=6, values_only=True) if row[0]]
+    assert [(x[0], x[1], x[2]) for x in syn[:2]] == [("archi-0", "Autre", 1), ("archi-0", "Tous les cas", 1)]
+    assert syn[0][5] == 2 and syn[0][8] is None  # moyenne des appels, σ indéfini avec un seul run
+    assert ("archi-1", "pas encore testée") in [(x[0], x[1]) for x in syn]
+
+
+def test_several_runs_give_statistics_per_case(tmp_path, monkeypatch):
+    from openpyxl import load_workbook
+
+    xlsx = tmp_path / "c.xlsx"
+    monkeypatch.setenv("SDD_COSTS_XLSX", str(xlsx))
+    for i, (tokens, brief) in enumerate([(100, "En tant que RTE, je veux voir la charge"),
+                                         (300, "En tant que RTE, je veux voir la charge"),
+                                         (50, "solde de congés payés")]):
+        sid = f"r{i}"
+        monkeypatch.setattr(costs, "_graph_context", lambda sid=sid: (sid, "specify"))
+        costs.begin(sid, tmp_path, costs.run_meta(brief, "usine"))
+        u = costs.UsageHandler()
+        u.usages.append(("gemini-3.5-flash", {"input_tokens": tokens, "output_tokens": 0, "total_tokens": tokens}))
+        costs.record(u, "Spec", "principal", "gemini", "gemini-3.5-flash", 1.0, "ok")
+        costs.finish(sid, "terminé")
+    wb = load_workbook(xlsx)
+    syn = {(row[0], row[1]): row for row in wb["Synthèse"].iter_rows(min_row=6, values_only=True) if row[0]}
+    cas1 = syn[("archi-0", "Cas 1 - PI Planning")]
+    assert cas1[2] == 2 and cas1[17:21] == (200, 100, 300, pytest.approx(141.421356, rel=1e-4))
+    assert syn[("archi-0", "Tous les cas")][2] == 3
+    runs = [dict(zip(costs.RUN_COLS, r)) for r in wb["archi-0 runs"].iter_rows(min_row=2, values_only=True)]
+    assert [(r["Cas de test"], r["Run n°"]) for r in runs] == [
+        ("Cas 1 - PI Planning", 1), ("Cas 1 - PI Planning", 2), ("Cas 2 - Congés payés", 1)]
+    assert wb["Comparaison"]._charts
 
 
 def test_excel_disabled(tmp_path, monkeypatch):

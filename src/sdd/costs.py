@@ -15,13 +15,16 @@ Variables d'environnement :
 SDD_COSTS_XLSX = chemin du fichier Excel (défaut : ~/Documents/SDD_Langchain/couts-et-comparaison/couts-sdd.xlsx
                  si ce dossier existe, sinon out/couts-sdd.xlsx). "0" ou "" = pas d'Excel (relevés JSONL seulement).
 SDD_ARCHI      = architecture mesurée (défaut archi-0) : chaque architecture a ses propres feuilles.
+SDD_CAS        = cas de test du run (sinon reconnu d'après le brief : Cas 1, 2 ou 3 de donnees-de-test/cas-de-test.md).
 
 Reconstruire l'Excel à partir des relevés déjà enregistrés :  sdd-costs out/   (ou python -m sdd.costs out/)
+Recalculer la synthèse après une correction de prix ou de la colonne « Compté » :  sdd-costs
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -148,7 +151,7 @@ def run_meta(brief: str = "", mode: str = "") -> dict:
     lines = [ln.strip() for ln in brief.splitlines() if ln.strip()]
     # 1re phrase utile : on saute les titres Markdown (« ## Énoncé ») s'il y a du texte après
     first = next((ln for ln in lines if not ln.startswith("#")), lines[0].strip("# ") if lines else "")
-    return {"brief": first[:120], "provider": llm.provider(), "model": llm.model_name(),
+    return {"brief": first[:120], "case": detect_case(brief), "provider": llm.provider(), "model": llm.model_name(),
             "fallback": llm.fallback_label() or "(aucun)",
             "guardian_model": (llm.guardian_name() if llm.guardian_semantic_enabled() else "(déterministe seul)"),
             "corrector_model": (llm.corrector_name() if llm.corrector_enabled() else "(désactivé)"), "mode": mode}
@@ -302,156 +305,512 @@ def summary_text(session: str, out_dir: str | Path | None = None) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# Excel (openpyxl)
+# Résultat d'un run (qualité) : relevé à chaque pause / fin, à côté des coûts
 # --------------------------------------------------------------------------- #
-RUN_COLS = ["Début", "Session", "Statut", "Brief", "Fournisseur", "Modèle principal", "Secours", "Modèle Gardien",
-            "Modèle Correcteur", "Mode", "Appels API", "Appels réussis", "Appels sans réponse",
-            "Tokens entrée", "Tokens sortie", "dont raisonnement", "Tokens total", "Durée LLM (s)",
-            "Coût si payant ($)", "Coût réel offre gratuite ($)", "Modèles utilisés", "Dernière mise à jour"]
-CALL_COLS = ["Heure", "Session", "Étape (nœud)", "Objet produit", "Rôle", "Fournisseur", "Modèle", "Statut",
+CASES = [  # cas de test communs (donnees-de-test/cas-de-test.md), reconnus d'après le brief ; SDD_CAS force la valeur
+    ("Cas 1 - PI Planning", ("pi planning", "en tant que rte")),
+    ("Cas 2 - Congés payés", ("congés payés", "conges payes")),
+    ("Cas 3 - Réservation de salles", ("réserver une salle", "salle de réunion", "salles de réunion")),
+]
+
+
+def detect_case(brief: str) -> str:
+    """Cas de test du run : SDD_CAS s'il est défini, sinon d'après le brief ("" si brief vide, « Autre » sinon)."""
+    forced = os.getenv("SDD_CAS", "").strip()
+    if forced:
+        return forced
+    text = brief.lower()
+    if not text.strip():
+        return ""
+    return next((name for name, keys in CASES if any(k in text for k in keys)), "Autre")
+
+
+def _tests_counts(output: str) -> tuple[int | None, int | None]:
+    """(réussis, en échec) d'après la dernière ligne de résumé de pytest, ou (None, None)."""
+    for line in reversed(str(output).splitlines()):
+        found = re.findall(r"(\d+) (passed|failed|errors?)\b", line)
+        if found:
+            ok = sum(int(n) for n, k in found if k == "passed")
+            return ok, sum(int(n) for n, k in found if k != "passed")
+    return None, None
+
+
+def outcome(session: str, values: dict | None) -> None:
+    """Relève les indicateurs de qualité du run à partir de l'état du graphe (journal d'audit, tests).
+    Ne lève jamais : c'est un relevé, pas une étape du workflow."""
+    folder = _DIRS.get(session)
+    if folder is None or not values:
+        return
+    try:
+        audit = values.get("audit") or []
+        decisions = [e for e in audit if e.get("type") == "décision" and not e.get("refused")]
+        alerts = {a.get("id") or a.get("message") for e in audit if e.get("type") == "contrôle"
+                  for a in e.get("alerts", []) if a.get("severity") != "info"}
+        verify = values.get("verify") or {}
+        if not verify:
+            tests = "non atteints"
+        elif verify.get("env_error"):
+            tests = "erreur d'environnement"
+        elif not verify.get("ran"):
+            tests = "aucun test" if verify.get("passed") else "non lancés"
+        else:
+            tests = "OK" if verify.get("passed") else "échec"
+        ok, ko = _tests_counts(verify.get("output", "")) if verify.get("ran") else (None, None)
+        spec, tasks = values.get("spec") or {}, values.get("tasks") or {}
+        row = {"type": "outcome", "time": _now(), "session": session,
+               "interventions": len(decisions), "questions": sum(len(e.get("answers") or {}) for e in decisions),
+               "alerts": len(alerts), "corrector": sum(1 for e in audit if e.get("type") == "correcteur"),
+               "requirements": len(spec.get("requirements") or []), "tasks": len(tasks.get("tasks") or []),
+               "written": len(values.get("written") or []), "tests": tests, "tests_ok": ok, "tests_ko": ko}
+        _append(folder, session, [row])
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# Excel (openpyxl) : classeur régénéré en entier à chaque mise à jour
+# --------------------------------------------------------------------------- #
+# Les feuilles de détail (« archi-N runs / étapes / appels ») sont la mémoire du classeur : à chaque mise à jour, on les
+# relit, on remplace les lignes de la session versée, puis on réécrit tout (synthèse, comparaison, détail). Les coûts
+# sont recalculés avec les prix de la feuille « Tarifs » (vos corrections y sont conservées), de même que la colonne
+# « Compté dans la synthèse » que vous pouvez passer à « non » pour écarter un run.
+RUN_COLS = ["Cas de test", "Run n°", "Compté dans la synthèse", "Début", "Fin", "Session", "Statut", "Brief",
+            "Fournisseur", "Modèle principal", "Secours", "Modèle Gardien", "Modèle Correcteur", "Mode",
+            "Appels API", "Appels réussis", "Appels sans réponse", "Tokens entrée", "Tokens sortie",
+            "dont raisonnement", "Tokens total", "Durée LLM (s)", "Durée totale (s)", "Coût si payant ($)",
+            "Coût réel offre gratuite ($)", "Interventions humaines", "Questions répondues", "Alertes Gardien",
+            "Tours Correcteur", "Exigences (FR)", "Tâches", "Fichiers écrits", "Tests", "Tests réussis",
+            "Tests en échec", "Modèles utilisés", "Dernière mise à jour"]
+STEP_COLS = ["Cas de test", "Session", "Étape (nœud)", "Fournisseur", "Modèle", "Appels API", "Appels sans réponse",
              "Tokens entrée", "Tokens sortie", "dont raisonnement", "Tokens total", "Durée (s)", "Coût si payant ($)"]
-STEP_COLS = ["Session", "Étape (nœud)", "Fournisseur", "Modèle", "Appels API", "Appels sans réponse",
-             "Tokens entrée", "Tokens sortie", "dont raisonnement", "Tokens total", "Durée (s)", "Coût si payant ($)"]
-CMP_COLS = ["Architecture", "Description", "Runs", "Runs terminés", "Appels API / run (moy.)",
-            "Tokens entrée / run (moy.)", "Tokens sortie / run (moy.)", "Tokens total / run (moy.)",
-            "Durée LLM / run (s, moy.)", "Coût si payant / run ($, moy.)", "Coût réel offre gratuite ($)",
-            "Total appels API", "Total tokens", "Coût total si payant ($)"]
+CALL_COLS = ["Cas de test", "Heure", "Session", "Étape (nœud)", "Objet produit", "Rôle", "Fournisseur", "Modèle",
+             "Statut", "Tokens entrée", "Tokens sortie", "dont raisonnement", "Tokens total", "Durée (s)",
+             "Coût si payant ($)"]
+KINDS = {"runs": RUN_COLS, "étapes": STEP_COLS, "appels": CALL_COLS}
+STAT_METRICS = [("Appels API", "#,##0.0"), ("Tokens entrée", "#,##0"), ("Tokens sortie", "#,##0"),
+                ("Tokens total", "#,##0"), ("Durée LLM (s)", "0.0"), ("Coût si payant ($)", "0.0000")]
+QUALITY = ["Interventions humaines", "Questions répondues", "Alertes Gardien", "Tours Correcteur"]
+FORMATS = {"#,##0": ("Appels API", "Appels réussis", "Appels sans réponse", "Tokens entrée", "Tokens sortie",
+                     "dont raisonnement", "Tokens total"),
+           "0.0": ("Durée LLM (s)", "Durée totale (s)", "Durée (s)"),
+           "0.000000": ("Coût si payant ($)",), "0": ("Coût réel offre gratuite ($)",)}
+BLUE, LIGHT, GREY = "1F4E79", "DDEBF7", "F2F2F2"
+UNKNOWN = "prix inconnu"
 
 
-def _cost_formula(model_cell: str, in_cell: str, out_cell: str) -> str:
-    look = "VLOOKUP({m},Tarifs!$A:$C,{i},FALSE)"
-    return (f'=IFERROR({in_cell}/1000000*{look.format(m=model_cell, i=2)}'
-            f'+{out_cell}/1000000*{look.format(m=model_cell, i=3)},"prix inconnu")')
+def _style():
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+    return {"head": Font(bold=True, color="FFFFFF"), "fill": PatternFill("solid", fgColor=BLUE),
+            "light": PatternFill("solid", fgColor=LIGHT), "grey": PatternFill("solid", fgColor=GREY),
+            "wrap": Alignment(wrap_text=True, vertical="center", horizontal="center"),
+            "bold": Font(bold=True), "title": Font(bold=True, size=14, color=BLUE), "italic": Font(italic=True),
+            "top": Border(top=Side(style="thin", color="808080"))}
 
 
-def _sheet(wb, name: str, cols: list[str]):
-    from openpyxl.styles import Alignment, Font, PatternFill
-
-    if name in wb.sheetnames:
-        return wb[name]
-    ws = wb.create_sheet(name)
-    ws.append(cols)
-    for c in ws[1]:
-        c.font = Font(bold=True, color="FFFFFF")
-        c.fill = PatternFill("solid", fgColor="1F4E79")
-        c.alignment = Alignment(wrap_text=True, vertical="center")
-    ws.freeze_panes = "A2"
-    for i, col in enumerate(cols, 1):
-        ws.column_dimensions[ws.cell(1, i).column_letter].width = max(12, min(34, len(col) + 4))
-    return ws
+def _read_rows(ws) -> list[dict]:
+    head = [c.value for c in ws[1]]
+    return [{h: v for h, v in zip(head, r) if h} for r in ws.iter_rows(min_row=2, values_only=True)
+            if any(v not in (None, "") for v in r)]
 
 
-def _drop_session(ws, session: str, col: int) -> None:
-    for r in range(ws.max_row, 1, -1):
-        if str(ws.cell(r, col).value) == session:
-            ws.delete_rows(r)
+def _read_prices(wb) -> dict[str, list]:
+    prices = {m: [pin, pout, note] for m, (pin, pout, note) in PRICES.items()}
+    if wb is not None and "Tarifs" in wb.sheetnames:
+        for r in wb["Tarifs"].iter_rows(min_row=2, values_only=True):
+            if r and r[0] and not str(r[0]).startswith("Sources") and len(r) >= 3:
+                prices[str(r[0])] = [r[1], r[2], r[3] if len(r) > 3 else ""]  # vos corrections priment
+    return prices
 
 
-def _tarifs(wb, used: set[str]) -> None:
-    ws = _sheet(wb, "Tarifs", ["Modèle", "Entrée ($ / M tokens)", "Sortie ($ / M tokens)", "Remarque"])
-    known = {str(ws.cell(r, 1).value) for r in range(2, ws.max_row + 1)}
-    for m, (pin, pout, note) in PRICES.items():
-        if m not in known:  # on n'écrase jamais un prix corrigé à la main
-            ws.append([m, pin, pout, note])
-            known.add(m)
-    for m in sorted(used - known):
-        if m:
-            ws.append([m, None, None, "Prix inconnu : à compléter (les coûts de ce modèle s'afficheront alors)"])
-    ws.column_dimensions["A"].width = 26
-    ws.column_dimensions["D"].width = 90
-    note_row = ws.max_row + 2
-    if not any(str(ws.cell(r, 1).value or "").startswith("Sources") for r in range(2, ws.max_row + 1)):
-        ws.cell(note_row, 1, PRICE_SOURCES)
+def _cost(prices: dict, model, tin, tout) -> float | str:
+    tin, tout = int(tin or 0), int(tout or 0)
+    if not tin and not tout:
+        return 0.0
+    p = prices.get(str(model or "").removeprefix("models/"))
+    if not p or not all(isinstance(x, (int, float)) for x in p[:2]):
+        return UNKNOWN
+    return round(tin / 1e6 * p[0] + tout / 1e6 * p[1], 6)
 
 
-def _comparison(wb) -> None:
-    from openpyxl.styles import Font
-
-    if "Comparaison" in wb.sheetnames:
-        del wb["Comparaison"]
-    ws = _sheet(wb, "Comparaison", CMP_COLS)
-    wb.move_sheet("Comparaison", offset=-wb.index(wb["Comparaison"]))
-    for a in ARCHIS:
-        runs = f"'{a} runs'"
-        if f"{a} runs" not in wb.sheetnames:
-            ws.append([a, ARCHI_TITLES.get(a, ""), "pas encore testée"])
-            continue
-        col = {name: wb[f"{a} runs"].cell(1, i).column_letter for i, name in enumerate(RUN_COLS, 1)}
-
-        def avg(name: str) -> str:
-            return f'=IFERROR(AVERAGE({runs}!{col[name]}:{col[name]}),"")'
-
-        ws.append([a, ARCHI_TITLES.get(a, ""), f"=COUNTA({runs}!B:B)-1",
-                   f'=COUNTIF({runs}!{col["Statut"]}:{col["Statut"]},"terminé")',
-                   avg("Appels API"), avg("Tokens entrée"), avg("Tokens sortie"), avg("Tokens total"),
-                   avg("Durée LLM (s)"), avg("Coût si payant ($)"), 0,
-                   f"=SUM({runs}!{col['Appels API']}:{col['Appels API']})",
-                   f"=SUM({runs}!{col['Tokens total']}:{col['Tokens total']})",
-                   f"=SUM({runs}!{col['Coût si payant ($)']}:{col['Coût si payant ($)']})"])
-    ws.column_dimensions["B"].width = 50
-    ws.cell(ws.max_row + 2, 1, "Rempli automatiquement à chaque run (pause, fin ou erreur). Coûts « si payant » = "
-                               "tokens × prix de la feuille Tarifs ; coût réel = 0 $ tant que l'on reste dans "
-                               "l'offre gratuite.").font = Font(italic=True)
+def _secs(a: str | None, b: str | None) -> float | None:
+    try:
+        return round((datetime.fromisoformat(str(b)) - datetime.fromisoformat(str(a))).total_seconds(), 1)
+    except (TypeError, ValueError):
+        return None
 
 
-def update_excel(path: str | Path, jsonl: str | Path) -> Path:
-    """Met à jour (ou crée) le classeur avec la session contenue dans `jsonl`. Idempotent."""
-    from openpyxl import Workbook, load_workbook
-
-    path = Path(path)
+def _session_rows(jsonl: str | Path) -> tuple[str, str, dict, list[dict], list[dict]]:
+    """(archi, session, ligne du run, lignes par étape, lignes par appel) d'un fichier couts-<session>.jsonl."""
     rows = read_jsonl(jsonl)
     metas = [r for r in rows if r.get("type") == "meta"]
     if not metas:
         raise ValueError(f"{jsonl} : aucune session")
     meta = {k: v for m in metas for k, v in m.items() if v not in (None, "")}  # la plus récente gagne
-    session, a = meta["session"], meta.get("archi", "archi-0")
+    session, a = str(meta["session"]), meta.get("archi", "archi-0")
+    case = meta.get("case") or detect_case(meta.get("brief", "")) or "Autre"
     calls = [r for r in rows if r.get("type") == "call" and r.get("session") == session]
     statuses = [r for r in rows if r.get("type") == "status"]
-    status = statuses[-1]["status"] if statuses else "en cours"
+    outs = [r for r in rows if r.get("type") == "outcome"]
+    o = outs[-1] if outs else {}
+    t = totals(calls)
+    start = metas[0]["time"]
+    end = statuses[-1]["time"] if statuses else (calls[-1]["time"] if calls else start)
+    run = {"Cas de test": case, "Début": start.replace("T", " "), "Fin": end.replace("T", " "), "Session": session,
+           "Statut": statuses[-1]["status"] if statuses else "en cours", "Brief": meta.get("brief", ""),
+           "Fournisseur": meta.get("provider", ""), "Modèle principal": meta.get("model", ""),
+           "Secours": meta.get("fallback", ""), "Modèle Gardien": meta.get("guardian_model", ""),
+           "Modèle Correcteur": meta.get("corrector_model", ""), "Mode": meta.get("mode", ""),
+           "Appels API": t["calls"], "Appels réussis": t["ok"], "Appels sans réponse": t["failed"],
+           "Tokens entrée": t["input_tokens"], "Tokens sortie": t["output_tokens"],
+           "dont raisonnement": t["reasoning_tokens"], "Tokens total": t["total_tokens"],
+           "Durée LLM (s)": t["seconds"], "Durée totale (s)": _secs(start, end), "Coût réel offre gratuite ($)": 0,
+           "Interventions humaines": o.get("interventions"), "Questions répondues": o.get("questions"),
+           "Alertes Gardien": o.get("alerts"), "Tours Correcteur": o.get("corrector"),
+           "Exigences (FR)": o.get("requirements"), "Tâches": o.get("tasks"), "Fichiers écrits": o.get("written"),
+           "Tests": o.get("tests", ""), "Tests réussis": o.get("tests_ok"), "Tests en échec": o.get("tests_ko"),
+           "Modèles utilisés": ", ".join(sorted({c["model"] for c in calls})),
+           "Dernière mise à jour": _now().replace("T", " ")}
+    steps = [{"Cas de test": case, "Session": session, "Étape (nœud)": s["step"], "Fournisseur": s["provider"],
+              "Modèle": s["model"], "Appels API": s["calls"], "Appels sans réponse": s["failed"],
+              "Tokens entrée": s["input_tokens"], "Tokens sortie": s["output_tokens"],
+              "dont raisonnement": s["reasoning_tokens"], "Tokens total": s["total_tokens"], "Durée (s)": s["seconds"]}
+             for s in by_step(calls)]
+    call_rows = [{"Cas de test": case, "Heure": c["time"].replace("T", " "), "Session": session,
+                  "Étape (nœud)": c["step"], "Objet produit": c["object"], "Rôle": c["role"],
+                  "Fournisseur": c["provider"], "Modèle": c["model"], "Statut": c["status"],
+                  "Tokens entrée": c["input_tokens"], "Tokens sortie": c["output_tokens"],
+                  "dont raisonnement": c["reasoning_tokens"], "Tokens total": c["total_tokens"],
+                  "Durée (s)": c["seconds"]} for c in calls]
+    return a, session, run, steps, call_rows
+
+
+def _num(v) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _stats(values: list) -> tuple:
+    import statistics
+
+    nums = [x for x in (_num(v) for v in values) if x is not None]
+    if not nums:
+        return (None, None, None, None)
+    return (statistics.mean(nums), min(nums), max(nums), statistics.stdev(nums) if len(nums) > 1 else None)
+
+
+def _counted(run: dict) -> bool:
+    return str(run.get("Compté dans la synthèse") or "").strip().lower() in ("oui", "o", "yes", "x", "1", "true")
+
+
+def _case_order(cases) -> list[str]:
+    known = [n for n, _ in CASES]
+    return sorted(set(cases), key=lambda c: (known.index(c) if c in known else len(known), str(c)))
+
+
+def _table(ws, cols: list[str], rows: list[dict], st) -> None:
+    from openpyxl.utils import get_column_letter
+
+    ws.append(cols)
+    for c in ws[1]:
+        c.font, c.fill, c.alignment = st["head"], st["fill"], st["wrap"]
+    ws.row_dimensions[1].height = 32
+    for r in rows:
+        ws.append([r.get(c) for c in cols])
+    for i, col in enumerate(cols, 1):
+        letter = get_column_letter(i)
+        width = max([len(col)] + [len(str(r.get(col) or "")) for r in rows[:200]])
+        ws.column_dimensions[letter].width = max(10, min(40, width + 2))
+        fmt = next((f for f, names in FORMATS.items() if col in names), None)
+        if fmt:
+            for (cell,) in ws.iter_rows(min_row=2, min_col=i, max_col=i):
+                if isinstance(cell.value, (int, float)):
+                    cell.number_format = fmt
+    ws.freeze_panes = "A2"
+    if rows:
+        ws.auto_filter.ref = ws.dimensions
+
+
+def _synthesis_rows(data: dict) -> list[tuple[str, str, list[dict], int]]:
+    """[(archi, cas ou « Tous les cas », runs comptés, nombre total de runs)] dans l'ordre d'affichage."""
+    out = []
+    for a in data:
+        runs = data[a]["runs"]
+        if not runs:
+            out.append((a, "", [], 0))
+            continue
+        for case in _case_order(r["Cas de test"] for r in runs):
+            rs = [r for r in runs if r["Cas de test"] == case]
+            out.append((a, case, [r for r in rs if _counted(r)], len(rs)))
+        out.append((a, "Tous les cas", [r for r in runs if _counted(r)], len(runs)))
+    return out
+
+
+def _tests_ok(rs: list[dict]) -> str:
+    return f"{sum(1 for r in rs if r.get('Tests') == 'OK')} / {len(rs)}" if rs else ""
+
+
+def _synthesis(wb, data: dict, st) -> None:
+    from openpyxl.utils import get_column_letter
+
+    ws = wb.create_sheet("Synthèse")
+    ws["A1"] = "Synthèse des runs par architecture et par cas de test"
+    ws["A1"].font = st["title"]
+    ws["A2"] = ("Statistiques sur les runs comptés (colonne « Compté dans la synthèse » = oui des feuilles « runs », "
+                "par défaut les runs terminés). Moy. = moyenne par run, σ = écart-type (à partir de 2 runs). "
+                f"Mis à jour le {_now().replace('T', ' à ')}.")
+    ws["A2"].font = st["italic"]
+    fixed = ["Architecture", "Cas de test", "Runs comptés", "Runs (total)", "Tests OK"]
+    col = 1
+    for name in fixed:
+        ws.cell(4, col, name)
+        ws.merge_cells(start_row=4, start_column=col, end_row=5, end_column=col)
+        col += 1
+    for name, _ in STAT_METRICS:
+        ws.cell(4, col, name)
+        ws.merge_cells(start_row=4, start_column=col, end_row=4, end_column=col + 3)
+        for j, sub in enumerate(("moy.", "min", "max", "σ")):
+            ws.cell(5, col + j, sub)
+        col += 4
+    ws.cell(4, col, "Qualité (moyenne par run)")
+    ws.merge_cells(start_row=4, start_column=col, end_row=4, end_column=col + len(QUALITY) - 1)
+    for j, name in enumerate(QUALITY):
+        ws.cell(5, col + j, name)
+    last = col + len(QUALITY) - 1
+    for row in (4, 5):
+        for c in range(1, last + 1):
+            cell = ws.cell(row, c)
+            cell.font, cell.fill, cell.alignment = st["head"], st["fill"], st["wrap"]
+    ws.row_dimensions[5].height = 45
+    r = 6
+    prev = None
+    for a, case, rs, n in _synthesis_rows(data):
+        values = [a, case or "pas encore testée", len(rs) if n else None, n or None, _tests_ok(rs)]
+        for name, _ in STAT_METRICS:
+            values += list(_stats([x.get(name) for x in rs]))
+        values += [_stats([x.get(q) for x in rs])[0] for q in QUALITY]
+        for c, v in enumerate(values, 1):
+            ws.cell(r, c, v)
+        c = 6
+        for _, fmt in STAT_METRICS:
+            for j in range(4):
+                ws.cell(r, c + j).number_format = fmt
+            c += 4
+        for j in range(len(QUALITY)):
+            ws.cell(r, c + j).number_format = "0.0"
+        if case == "Tous les cas":
+            for c in range(1, last + 1):
+                ws.cell(r, c).font, ws.cell(r, c).fill = st["bold"], st["light"]
+        if prev is not None and prev != a:
+            for c in range(1, last + 1):
+                ws.cell(r, c).border = st["top"]
+        prev = a
+        r += 1
+    ws.column_dimensions["A"].width = 11
+    ws.column_dimensions["B"].width = 30
+    for c in range(3, last + 1):
+        ws.column_dimensions[get_column_letter(c)].width = 12
+    ws.freeze_panes = "C6"
+
+
+def _comparison(wb, data: dict, st) -> None:
+    from openpyxl.chart import BarChart, Reference
+
+    ws = wb.create_sheet("Comparaison")
+    ws["A1"] = "Comparaison des architectures, à cas de test égal"
+    ws["A1"].font = st["title"]
+    ws["A2"] = ("Moyennes par run sur les runs comptés. Écart = différence relative avec archi-0 (référence) sur le "
+                "même cas : un écart négatif signifie moins de tokens ou un coût plus faible que la référence.")
+    ws["A2"].font = st["italic"]
+    head = ["Architecture", "Description", "Runs comptés", "Appels API (moy.)", "Tokens total (moy.)",
+            "Écart tokens vs archi-0", "Coût si payant ($, moy.)", "Écart coût vs archi-0", "Durée LLM (s, moy.)",
+            "Tests OK", "Interventions humaines (moy.)", "Alertes Gardien (moy.)"]
+    fmts = [None, None, "0", "#,##0.0", "#,##0", "+0%;-0%;0%", "0.0000", "+0%;-0%;0%", "0.0", None, "0.0", "0.0"]
+    groups = _synthesis_rows(data)
+    cases = _case_order(c for _, c, _, n in groups if n and c != "Tous les cas") + ["Tous les cas"]
+    archis = [a for a in data if data[a]["runs"]]
+    means: dict[tuple[str, str], dict] = {}
+    for a, case, rs, n in groups:
+        if n:
+            means[(a, case)] = {m: _stats([x.get(m) for x in rs])[0] for m in
+                                ("Appels API", "Tokens total", "Coût si payant ($)", "Durée LLM (s)", *QUALITY)}
+            means[(a, case)]["runs"], means[(a, case)]["tests"] = len(rs), _tests_ok(rs)
+    r = 4
+    for case in cases:
+        ws.cell(r, 1, case).font = st["title"]
+        r += 1
+        for c, h in enumerate(head, 1):
+            cell = ws.cell(r, c, h)
+            cell.font, cell.fill, cell.alignment = st["head"], st["fill"], st["wrap"]
+        ws.row_dimensions[r].height = 32
+        r += 1
+        ref = means.get(("archi-0", case), {})
+        for a in data:
+            m = means.get((a, case))
+            if m is None:
+                row = [a, ARCHI_TITLES.get(a, ""), "pas encore testée" if not data[a]["runs"] else "aucun run"]
+            else:
+                def gap(key: str):
+                    base, v = _num(ref.get(key)), _num(m.get(key))
+                    return None if a == "archi-0" or not base or v is None else v / base - 1
+                row = [a, ARCHI_TITLES.get(a, ""), m["runs"], m["Appels API"], m["Tokens total"], gap("Tokens total"),
+                       m["Coût si payant ($)"], gap("Coût si payant ($)"), m["Durée LLM (s)"], m["tests"],
+                       m["Interventions humaines"], m["Alertes Gardien"]]
+            for c, v in enumerate(row, 1):
+                cell = ws.cell(r, c, v)
+                if fmts[c - 1] and isinstance(v, (int, float)):
+                    cell.number_format = fmts[c - 1]
+            r += 1
+        r += 1
+    widths = [13, 52, 10, 12, 13, 13, 13, 13, 12, 10, 14, 13]
+    for i, w in enumerate(widths):
+        ws.column_dimensions[chr(65 + i)].width = w
+    if not archis:
+        return
+    # données des graphiques : une ligne par cas, une colonne par architecture
+    for title, key, fmt in (("Tokens total moyens par run", "Tokens total", "#,##0"),
+                            ("Coût moyen par run si payant ($)", "Coût si payant ($)", "0.0000")):
+        r += 1
+        ws.cell(r, 1, title).font = st["bold"]
+        top = r + 1
+        ws.cell(top, 1, "Cas de test")
+        for j, a in enumerate(archis, 2):
+            ws.cell(top, j, a)
+        for i, case in enumerate(cases[:-1] or cases, 1):
+            ws.cell(top + i, 1, case)
+            for j, a in enumerate(archis, 2):
+                v = _num((means.get((a, case)) or {}).get(key))
+                ws.cell(top + i, j, v).number_format = fmt
+        bottom = top + len(cases[:-1] or cases)
+        chart = BarChart()
+        chart.type, chart.title, chart.y_axis.title = "col", title, key
+        chart.add_data(Reference(ws, min_col=2, max_col=1 + len(archis), min_row=top, max_row=bottom), titles_from_data=True)
+        chart.set_categories(Reference(ws, min_col=1, min_row=top + 1, max_row=bottom))
+        chart.height, chart.width = 8, 16
+        ws.add_chart(chart, f"N{4 if key == 'Tokens total' else 22}")
+        r = bottom + 1
+
+
+def _readme(wb, data: dict, st) -> None:
+    from openpyxl.styles import Alignment
+
+    ws = wb.create_sheet("Lisez-moi")
+    n = sum(len(d["runs"]) for d in data.values())
+    lines = [
+        ("Coûts et comparaison des architectures SDD (LangChain / LangGraph)", st["title"]),
+        (f"Mis à jour le {_now().replace('T', ' à ')} · {n} run(s) enregistré(s).", st["italic"]),
+        ("", None),
+        ("Objet", st["bold"]),
+        ("Chaque architecture du workflow Spec-Driven Development est rejouée plusieurs fois sur les mêmes cas de test, "
+         "avec les mêmes réglages. Ce classeur mesure, pour chaque run, le coût LLM (appels API, tokens, durée, prix) "
+         "et quelques indicateurs de qualité (tests, interventions humaines, alertes du Gardien).", None),
+        ("", None),
+        ("Feuilles", st["bold"]),
+        ("Synthèse : par architecture et par cas de test, moyenne, minimum, maximum et écart-type par run.", None),
+        ("Comparaison : les architectures côte à côte pour chaque cas, écarts relatifs à archi-0, graphiques.", None),
+        ("archi-N runs : une ligne par run (configuration, coûts, qualité). archi-N étapes : coûts par étape du "
+         "workflow et par modèle. archi-N appels : chaque appel API, un par ligne.", None),
+        ("Tarifs : prix payants par million de tokens, modifiables.", None),
+        ("", None),
+        ("Définitions", st["bold"]),
+        ("Appel API : une requête envoyée au fournisseur du modèle, réussie ou non (les échecs sont comptés à part).", None),
+        ("Tokens : valeurs renvoyées par le fournisseur (usage_metadata), pas des estimations. Les tokens de "
+         "raisonnement sont inclus dans les tokens de sortie.", None),
+        ("Coût si payant : tokens × prix de la feuille Tarifs. Coût réel : 0 $ tant que l'offre gratuite suffit.", None),
+        ("Durée LLM : temps passé à attendre le modèle. Durée totale : du lancement à la fin, pauses humaines comprises.", None),
+        ("Interventions humaines : décisions prises à une pause du Gardien. Questions répondues : réponses saisies. "
+         "Alertes Gardien : alertes distinctes (hors informations). Tours Correcteur : corrections automatiques.", None),
+        ("Tests : résultat de la dernière exécution de pytest sur le code généré (OK, échec, non atteints…).", None),
+        ("", None),
+        ("Règles de calcul", st["bold"]),
+        ("Seuls les runs comptés entrent dans la synthèse et la comparaison : par défaut les runs terminés. Pour écarter "
+         "un run (par exemple interrompu par un quota), mettez « non » dans sa colonne « Compté dans la synthèse ».", None),
+        ("Le classeur est régénéré à chaque run. Après avoir modifié un prix ou la colonne « Compté », lancez "
+         "`sdd-costs` (sans argument) pour recalculer la synthèse ; vos modifications sont conservées.", None),
+        ("", None),
+        ("Réglages communs des runs", st["bold"]),
+        ("Voir donnees-de-test/cas-de-test.md : mêmes cas, mêmes réponses aux questions du Gardien, mêmes modèles "
+         "(les colonnes Modèle principal, Secours, Gardien et Correcteur de chaque run permettent de le vérifier).", None),
+        ("", None),
+        (PRICE_SOURCES, st["italic"]),
+    ]
+    for i, (text, font) in enumerate(lines, 1):
+        cell = ws.cell(i, 1, text)
+        cell.alignment = Alignment(wrap_text=True, vertical="top")
+        if font:
+            cell.font = font
+    ws.column_dimensions["A"].width = 120
+
+
+def update_excel(path: str | Path, jsonl: str | Path | None = None) -> Path:
+    """Verse la session de `jsonl` (si donné) dans le classeur, puis le régénère en entier. Idempotent."""
+    from openpyxl import Workbook, load_workbook
+
+    path = Path(path)
+    old = load_workbook(path) if path.exists() else None
+    prices = _read_prices(old)
+    names = list(ARCHIS)
+    if old is not None:
+        names += sorted({s.rsplit(" ", 1)[0] for s in old.sheetnames
+                         if s.startswith("archi-") and s.rsplit(" ", 1)[0] not in names})
+    data: dict[str, dict[str, list[dict]]] = {a: {k: [] for k in KINDS} for a in names}
+    if old is not None:
+        for a in names:
+            for kind in KINDS:
+                if f"{a} {kind}" in old.sheetnames:
+                    data[a][kind] = _read_rows(old[f"{a} {kind}"])
+    if jsonl is not None:
+        a, session, run, steps, calls = _session_rows(jsonl)
+        d = data.setdefault(a, {k: [] for k in KINDS})
+        before = next((r for r in d["runs"] if str(r.get("Session")) == session), None)
+        keep = before is not None and before.get("Statut") == "terminé" and run["Statut"] == "terminé"
+        run["Compté dans la synthèse"] = (before.get("Compté dans la synthèse") if keep
+                                          else ("oui" if run["Statut"] == "terminé" else "non"))
+        for kind, new in (("runs", [run]), ("étapes", steps), ("appels", calls)):
+            d[kind] = [r for r in d[kind] if str(r.get("Session")) != session] + new
+    # coûts recalculés avec les prix courants ; numéros de run par (architecture, cas)
+    for a, d in data.items():
+        for kind in ("appels", "étapes"):
+            for r in d[kind]:
+                r["Coût si payant ($)"] = _cost(prices, r.get("Modèle"), r.get("Tokens entrée"), r.get("Tokens sortie"))
+                if r.get("Modèle") and str(r["Modèle"]) not in prices:
+                    prices[str(r["Modèle"])] = [None, None, "Prix inconnu : à compléter, puis lancer sdd-costs"]
+        for r in d["runs"]:
+            r["Cas de test"] = r.get("Cas de test") or detect_case(str(r.get("Brief") or "")) or "Autre"
+            costs_ = [c["Coût si payant ($)"] for c in d["appels"] if str(c.get("Session")) == str(r.get("Session"))]
+            r["Coût si payant ($)"] = UNKNOWN if UNKNOWN in costs_ else round(sum(costs_), 6)
+            r["Coût réel offre gratuite ($)"] = 0
+            if r.get("Compté dans la synthèse") in (None, ""):
+                r["Compté dans la synthèse"] = "oui" if r.get("Statut") == "terminé" else "non"
+        d["runs"].sort(key=lambda r: (_case_order([r["Cas de test"]] + [n for n, _ in CASES]).index(r["Cas de test"]),
+                                      str(r.get("Début") or "")))
+        seen: dict[str, int] = {}
+        for r in d["runs"]:
+            seen[r["Cas de test"]] = seen.get(r["Cas de test"], 0) + 1
+            r["Run n°"] = seen[r["Cas de test"]]
+        for kind in ("étapes", "appels"):
+            d[kind].sort(key=lambda r: str(r.get("Heure") or ""))  # stable : étapes gardent l'ordre d'apparition
+    for a in list(data):
+        if a not in ARCHIS and not any(data[a].values()):
+            del data[a]
+
+    st = _style()
+    wb = Workbook()
+    wb.remove(wb.active)
+    _readme(wb, data, st)
+    _synthesis(wb, data, st)
+    _comparison(wb, data, st)
+    for a, d in data.items():
+        if any(d.values()):
+            for kind, cols in KINDS.items():
+                _table(wb.create_sheet(f"{a} {kind}"), cols, d[kind], st)
+    ws = wb.create_sheet("Tarifs")
+    _table(ws, ["Modèle", "Entrée ($ / M tokens)", "Sortie ($ / M tokens)", "Remarque"],
+           [{"Modèle": m, "Entrée ($ / M tokens)": p[0], "Sortie ($ / M tokens)": p[1], "Remarque": p[2]}
+            for m, p in prices.items()], st)
+    ws.column_dimensions["D"].width = 90
+    ws.cell(ws.max_row + 2, 1, PRICE_SOURCES).font = st["italic"]
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        wb = load_workbook(path)
-    else:
-        wb = Workbook()
-        wb.remove(wb.active)
-    _tarifs(wb, {c["model"] for c in calls})
-
-    ws_c = _sheet(wb, f"{a} appels", CALL_COLS)
-    _drop_session(ws_c, session, 2)
-    for c in calls:
-        r = ws_c.max_row + 1
-        ws_c.append([c["time"].replace("T", " "), session, c["step"], c["object"], c["role"], c["provider"],
-                     c["model"], c["status"], c["input_tokens"], c["output_tokens"], c["reasoning_tokens"],
-                     c["total_tokens"], c["seconds"], _cost_formula(f"G{r}", f"I{r}", f"J{r}")])
-        ws_c.cell(r, 14).number_format = "0.000000"
-
-    ws_s = _sheet(wb, f"{a} étapes", STEP_COLS)
-    _drop_session(ws_s, session, 1)
-    for s in by_step(calls):
-        r = ws_s.max_row + 1
-        ws_s.append([session, s["step"], s["provider"], s["model"], s["calls"], s["failed"], s["input_tokens"],
-                     s["output_tokens"], s["reasoning_tokens"], s["total_tokens"], s["seconds"],
-                     _cost_formula(f"D{r}", f"G{r}", f"H{r}")])
-        ws_s.cell(r, 12).number_format = "0.000000"
-
-    ws_r = _sheet(wb, f"{a} runs", RUN_COLS)
-    _drop_session(ws_r, session, 2)
-    t = totals(calls)
-    appels = f"'{a} appels'"
-    ws_r.append([metas[0]["time"].replace("T", " "), session, status, meta.get("brief", ""), meta.get("provider", ""),
-                 meta.get("model", ""), meta.get("fallback", ""), meta.get("guardian_model", ""),
-                 meta.get("corrector_model", ""), meta.get("mode", ""), t["calls"], t["ok"], t["failed"],
-                 t["input_tokens"], t["output_tokens"], t["reasoning_tokens"], t["total_tokens"], t["seconds"],
-                 f"=SUMIFS({appels}!N:N,{appels}!B:B,B{ws_r.max_row + 1})", 0,
-                 ", ".join(sorted({c["model"] for c in calls})), _now().replace("T", " ")])
-    ws_r.cell(ws_r.max_row, 19).number_format = "0.0000"
-
-    _comparison(wb)
-    order = ["Comparaison"] + [n for x in ARCHIS for n in (f"{x} runs", f"{x} étapes", f"{x} appels")
-                               if n in wb.sheetnames] + ["Tarifs"]
-    wb._sheets = [wb[n] for n in order] + [s for s in wb._sheets if s.title not in order]
-    wb.calculation.fullCalcOnLoad = True  # Excel / Numbers recalculent les formules à l'ouverture
     tmp = path.with_name(f".~{path.name}.tmp")
     wb.save(tmp)
     os.replace(tmp, path)  # écriture atomique : jamais de fichier à moitié écrit
@@ -459,14 +818,15 @@ def update_excel(path: str | Path, jsonl: str | Path) -> Path:
 
 
 def main() -> None:
-    """sdd-costs DOSSIER... : (re)verse dans l'Excel toutes les sessions trouvées (fichiers couts-<session>.jsonl)."""
+    """sdd-costs [DOSSIER...] : verse dans l'Excel les sessions trouvées (couts-<session>.jsonl), puis régénère la
+    synthèse. Sans argument : recalcule seulement (après une correction de prix ou de la colonne « Compté »)."""
     import argparse
 
     from dotenv import load_dotenv
 
     load_dotenv()
     ap = argparse.ArgumentParser(description="Remplit l'Excel des coûts à partir des relevés couts-<session>.jsonl")
-    ap.add_argument("dossiers", nargs="+")
+    ap.add_argument("dossiers", nargs="*")
     ap.add_argument("--xlsx", default=None, help="Fichier Excel (sinon SDD_COSTS_XLSX)")
     args = ap.parse_args()
     path = Path(args.xlsx).expanduser() if args.xlsx else xlsx_path()
@@ -476,7 +836,9 @@ def main() -> None:
     for f in sorted(files):
         update_excel(path, f)
         print(f"✔ {f}")
-    print(f"{len(files)} session(s) versée(s) dans {path}")
+    if not files:
+        update_excel(path)
+    print(f"{len(files)} session(s) versée(s) ; classeur régénéré : {path}")
 
 
 if __name__ == "__main__":

@@ -338,6 +338,10 @@ def render() -> None:
                 run_status = f"erreur : {type(exc).__name__}"
                 status.update(label="Erreur", state="error")
             finally:
+                try:  # indicateurs de qualité du run (interventions, alertes, tests), versés dans l'Excel
+                    costs.outcome(ss.thread, graph.get_state(_cfg(ss.thread)).values)
+                except Exception:  # noqa: BLE001
+                    pass
                 ss.cost_msg = costs.finish(ss.thread, run_status)
         st.rerun()
 

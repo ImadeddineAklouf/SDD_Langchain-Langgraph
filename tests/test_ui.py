@@ -72,6 +72,12 @@ def _app(tmp_path, monkeypatch, llm):
     for v in ("SDD_PROVIDER", "SDD_MODEL", "SDD_GUARDIAN_MODEL", "SDD_GUARDIAN_SEMANTIC"):
         monkeypatch.delenv(v, raising=False)
     monkeypatch.setenv("GOOGLE_API_KEY", "test")
+    # test hors ligne : le .env réel du poste (modèle, secours, clé Groq) ne doit pas être relu par l'application
+    import dotenv
+
+    monkeypatch.setattr(dotenv, "load_dotenv", lambda *a, **k: False)
+    for v in ("SDD_FALLBACK_PROVIDER", "SDD_FALLBACK_MODEL", "GROQ_API_KEY"):
+        monkeypatch.delenv(v, raising=False)
     # from_file : ui.py est exécuté comme script principal, exactement comme avec `streamlit run`
     return AppTest.from_file(sdd.ui.__file__, default_timeout=30).run()
 

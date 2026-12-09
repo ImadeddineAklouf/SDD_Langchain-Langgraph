@@ -1,6 +1,10 @@
 """CLI interactive : lance le graphe SDD et traite les alertes du Gardien dans le terminal.
 
 Usage : python -m sdd.cli examples/brief.md [--constitution examples/constitution.md] [--out out]
+
+Mode non interactif (scripts, runs enchaînés) : --batch arrête le run à la première pause du Gardien et écrit
+la boîte d'alertes dans <out>/pending-<session>.json ; on reprend avec
+  --thread <session> --decision '{"action": "answer", "answers": {"Q-001": "..."}}'   (ou --decision @fichier.json)
 """
 from __future__ import annotations
 
@@ -77,7 +81,14 @@ def main() -> None:
     ap.add_argument("--no-corrector", action="store_true", help="Sans Correcteur : toute alerte va directement à l'humain")
     ap.add_argument("--provider", choices=PROVIDERS, default=None, help="Fournisseur (sinon SDD_PROVIDER, défaut gemini)")
     ap.add_argument("--model", default=None, help="Modèle (sinon SDD_MODEL, défaut selon le fournisseur)")
+    ap.add_argument("--cas", default=None, help="Cas de test noté dans l'Excel (sinon reconnu d'après le brief)")
+    ap.add_argument("--batch", action="store_true",
+                    help="Non interactif : à une pause, écrit <out>/pending-<session>.json et s'arrête")
+    ap.add_argument("--decision", default=None,
+                    help="Avec --thread : décision à la pause en attente (JSON, ou @fichier.json)")
     args = ap.parse_args()
+    if args.cas:
+        os.environ["SDD_CAS"] = args.cas
     if args.provider:
         os.environ["SDD_PROVIDER"] = args.provider
         if not args.model:  # le modèle et le secours du .env visaient peut-être un autre fournisseur
@@ -102,13 +113,18 @@ def main() -> None:
 
     if args.thread:
         inp = None
+        if args.decision:
+            raw = args.decision
+            if raw.startswith("@"):
+                raw = Path(raw[1:]).read_text(encoding="utf-8")
+            inp = Command(resume=json.loads(raw))
     else:
         inp = {
             "brief": Path(args.brief).read_text(encoding="utf-8"),
             "constitution": Path(args.constitution).read_text(encoding="utf-8") if args.constitution else "",
         }
     # coûts LLM (tokens, appels API, prix) : relevés en direct, puis versés dans l'Excel à chaque pause et à la fin
-    brief_txt = inp["brief"] if inp else ""
+    brief_txt = inp["brief"] if isinstance(inp, dict) else ""
     costs.begin(thread, args.out, costs.run_meta(brief_txt, "supervisé" if args.supervised else "usine"))
     status = "erreur"
     try:
@@ -118,14 +134,26 @@ def main() -> None:
             if not intr:
                 status = "terminé"
                 break
-            status = "en pause"
-            print("\n" + costs.finish(thread, "en pause : décision humaine attendue"))
+            status = "en pause : décision humaine attendue"
+            if args.batch:  # non interactif : la boîte d'alertes est écrite, la décision viendra avec --decision
+                pending = Path(args.out) / f"pending-{thread}.json"
+                pending.write_text(json.dumps(intr[0].value, ensure_ascii=False, indent=2), encoding="utf-8")
+                print(f"\n⏸ Pause du Gardien ({intr[0].value['stage']}) : {pending}\n"
+                      f"Reprendre avec --thread {thread} --decision '<JSON>'")
+                break
+            print("\n" + costs.finish(thread, status))
             inp = Command(resume=_ask_gate(intr[0].value))
             status = "erreur"
     finally:
+        try:  # indicateurs de qualité du run (interventions, alertes, tests), versés dans l'Excel
+            costs.outcome(thread, graph.get_state(cfg).values)
+        except Exception:  # noqa: BLE001
+            pass
         print("\n" + costs.summary_text(thread))
         print(costs.finish(thread, status))
-    print("\nTerminé. Fichiers écrits :", json.dumps(result.get("written", []), ensure_ascii=False))
+    if status == "terminé":
+        (Path(args.out) / f"pending-{thread}.json").unlink(missing_ok=True)
+        print("\nTerminé. Fichiers écrits :", json.dumps(result.get("written", []), ensure_ascii=False))
 
 
 if __name__ == "__main__":
