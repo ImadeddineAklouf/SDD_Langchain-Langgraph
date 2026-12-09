@@ -368,6 +368,35 @@ def outcome(session: str, values: dict | None) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Évaluation du run par Claude (notes /10), versée dans le relevé de la session puis dans l'Excel
+# --------------------------------------------------------------------------- #
+QUALITY_GRID = [("Conformité au brief et aux scénarios Gherkin (fonctionnalités, règles métier, données)", 3),
+                ("Respect de la constitution (stack, routes, traçabilité S/FR, matrice, data-testid…)", 3),
+                ("Tests : ils passent ET couvrent ce que la constitution exige (limites, un test par scénario)", 2),
+                ("Aucune invention : rien d'absent des sources (messages, règles, dépendances, données)", 2)]
+GUARDIAN_GRID = [("Pièges attendus du cas relevés (questions ou alertes ; liste dans cas-de-test.md)", 4),
+                 ("Écarts réels de l'output bloqués ou signalés (constitution, inventions, dépendances)", 3),
+                 ("Peu de bruit : pas de fausse alerte ni d'avertissement inutile", 2),
+                 ("Questions posées utiles, précises, et réponses bien reprises ensuite", 1)]
+
+
+def evaluate(jsonl: str | Path, quality: float, guardian: float, comment: str = "",
+             quality_detail: str = "", guardian_detail: str = "") -> None:
+    """Ajoute l'évaluation (notes /10 de Claude) au relevé couts-<session>.jsonl ; la plus récente compte."""
+    for name, v in (("qualité", quality), ("Gardien", guardian)):
+        if not 0 <= float(v) <= 10:
+            raise ValueError(f"note {name} hors de 0..10 : {v}")
+    rows = read_jsonl(jsonl)
+    session = next((r["session"] for r in rows if r.get("type") == "meta"), None)
+    if session is None:
+        raise ValueError(f"{jsonl} : aucune session")
+    with _LOCK, open(jsonl, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"type": "evaluation", "time": _now(), "session": session, "quality": float(quality),
+                            "guardian": float(guardian), "comment": comment, "quality_detail": quality_detail,
+                            "guardian_detail": guardian_detail}, ensure_ascii=False) + "\n")
+
+
+# --------------------------------------------------------------------------- #
 # Excel (openpyxl) : classeur régénéré en entier à chaque mise à jour
 # --------------------------------------------------------------------------- #
 # Les feuilles de détail (« archi-N runs / étapes / appels ») sont la mémoire du classeur : à chaque mise à jour, on les
@@ -380,14 +409,15 @@ RUN_COLS = ["Cas de test", "Run n°", "Compté dans la synthèse", "Début", "Fi
             "dont raisonnement", "Tokens total", "Durée LLM (s)", "Durée totale (s)", "Coût si payant ($)",
             "Coût réel offre gratuite ($)", "Interventions humaines", "Questions répondues", "Alertes Gardien",
             "Tours Correcteur", "Exigences (FR)", "Tâches", "Fichiers écrits", "Tests", "Tests réussis",
-            "Tests en échec", "Modèles utilisés", "Dernière mise à jour"]
+            "Tests en échec", "Note qualité output (/10)", "Note Gardien (/10)", "Détail note qualité",
+            "Détail note Gardien", "Commentaire d'évaluation", "Modèles utilisés", "Dernière mise à jour"]
 STEP_COLS = ["Cas de test", "Session", "Étape (nœud)", "Fournisseur", "Modèle", "Appels API", "Appels sans réponse",
              "Tokens entrée", "Tokens sortie", "dont raisonnement", "Tokens total", "Durée (s)", "Coût si payant ($)"]
 CALL_COLS = ["Cas de test", "Heure", "Session", "Étape (nœud)", "Objet produit", "Rôle", "Fournisseur", "Modèle",
              "Statut", "Tokens entrée", "Tokens sortie", "dont raisonnement", "Tokens total", "Durée (s)",
              "Coût si payant ($)"]
 KINDS = {"runs": RUN_COLS, "étapes": STEP_COLS, "appels": CALL_COLS}
-STAT_METRICS = [("Appels API", "#,##0.0"), ("Tokens entrée", "#,##0"), ("Tokens sortie", "#,##0"),
+STAT_METRICS = [("Note qualité output (/10)", "0.0"), ("Note Gardien (/10)", "0.0"), ("Appels API", "#,##0.0"), ("Tokens entrée", "#,##0"), ("Tokens sortie", "#,##0"),
                 ("Tokens total", "#,##0"), ("Durée LLM (s)", "0.0"), ("Coût si payant ($)", "0.0000")]
 QUALITY = ["Interventions humaines", "Questions répondues", "Alertes Gardien", "Tours Correcteur"]
 FORMATS = {"#,##0": ("Appels API", "Appels réussis", "Appels sans réponse", "Tokens entrée", "Tokens sortie",
@@ -453,6 +483,8 @@ def _session_rows(jsonl: str | Path) -> tuple[str, str, dict, list[dict], list[d
     statuses = [r for r in rows if r.get("type") == "status"]
     outs = [r for r in rows if r.get("type") == "outcome"]
     o = outs[-1] if outs else {}
+    evals = [r for r in rows if r.get("type") == "evaluation"]
+    ev = evals[-1] if evals else {}
     t = totals(calls)
     start = metas[0]["time"]
     end = statuses[-1]["time"] if statuses else (calls[-1]["time"] if calls else start)
@@ -469,6 +501,9 @@ def _session_rows(jsonl: str | Path) -> tuple[str, str, dict, list[dict], list[d
            "Alertes Gardien": o.get("alerts"), "Tours Correcteur": o.get("corrector"),
            "Exigences (FR)": o.get("requirements"), "Tâches": o.get("tasks"), "Fichiers écrits": o.get("written"),
            "Tests": o.get("tests", ""), "Tests réussis": o.get("tests_ok"), "Tests en échec": o.get("tests_ko"),
+           "Note qualité output (/10)": ev.get("quality"), "Note Gardien (/10)": ev.get("guardian"),
+           "Détail note qualité": ev.get("quality_detail", ""), "Détail note Gardien": ev.get("guardian_detail", ""),
+           "Commentaire d'évaluation": ev.get("comment", ""),
            "Modèles utilisés": ", ".join(sorted({c["model"] for c in calls})),
            "Dernière mise à jour": _now().replace("T", " ")}
     steps = [{"Cas de test": case, "Session": session, "Étape (nœud)": s["step"], "Fournisseur": s["provider"],
@@ -621,10 +656,11 @@ def _comparison(wb, data: dict, st) -> None:
     ws["A2"] = ("Moyennes par run sur les runs comptés. Écart = différence relative avec archi-0 (référence) sur le "
                 "même cas : un écart négatif signifie moins de tokens ou un coût plus faible que la référence.")
     ws["A2"].font = st["italic"]
-    head = ["Architecture", "Description", "Runs comptés", "Appels API (moy.)", "Tokens total (moy.)",
+    head = ["Architecture", "Description", "Runs comptés", "Note qualité output (/10, moy.)",
+            "Note Gardien (/10, moy.)", "Appels API (moy.)", "Tokens total (moy.)",
             "Écart tokens vs archi-0", "Coût si payant ($, moy.)", "Écart coût vs archi-0", "Durée LLM (s, moy.)",
             "Tests OK", "Interventions humaines (moy.)", "Alertes Gardien (moy.)"]
-    fmts = [None, None, "0", "#,##0.0", "#,##0", "+0%;-0%;0%", "0.0000", "+0%;-0%;0%", "0.0", None, "0.0", "0.0"]
+    fmts = [None, None, "0", "0.0", "0.0", "#,##0.0", "#,##0", "+0%;-0%;0%", "0.0000", "+0%;-0%;0%", "0.0", None, "0.0", "0.0"]
     groups = _synthesis_rows(data)
     cases = _case_order(c for _, c, _, n in groups if n and c != "Tous les cas") + ["Tous les cas"]
     archis = [a for a in data if data[a]["runs"]]
@@ -632,7 +668,7 @@ def _comparison(wb, data: dict, st) -> None:
     for a, case, rs, n in groups:
         if n:
             means[(a, case)] = {m: _stats([x.get(m) for x in rs])[0] for m in
-                                ("Appels API", "Tokens total", "Coût si payant ($)", "Durée LLM (s)", *QUALITY)}
+                                ("Note qualité output (/10)", "Note Gardien (/10)", "Appels API", "Tokens total", "Coût si payant ($)", "Durée LLM (s)", *QUALITY)}
             means[(a, case)]["runs"], means[(a, case)]["tests"] = len(rs), _tests_ok(rs)
     r = 4
     for case in cases:
@@ -652,7 +688,8 @@ def _comparison(wb, data: dict, st) -> None:
                 def gap(key: str):
                     base, v = _num(ref.get(key)), _num(m.get(key))
                     return None if a == "archi-0" or not base or v is None else v / base - 1
-                row = [a, ARCHI_TITLES.get(a, ""), m["runs"], m["Appels API"], m["Tokens total"], gap("Tokens total"),
+                row = [a, ARCHI_TITLES.get(a, ""), m["runs"], m["Note qualité output (/10)"], m["Note Gardien (/10)"],
+                       m["Appels API"], m["Tokens total"], gap("Tokens total"),
                        m["Coût si payant ($)"], gap("Coût si payant ($)"), m["Durée LLM (s)"], m["tests"],
                        m["Interventions humaines"], m["Alertes Gardien"]]
             for c, v in enumerate(row, 1):
@@ -661,13 +698,16 @@ def _comparison(wb, data: dict, st) -> None:
                     cell.number_format = fmts[c - 1]
             r += 1
         r += 1
-    widths = [13, 52, 10, 12, 13, 13, 13, 13, 12, 10, 14, 13]
+    widths = [13, 52, 10, 12, 12, 12, 13, 13, 13, 13, 12, 10, 14, 13]
     for i, w in enumerate(widths):
         ws.column_dimensions[chr(65 + i)].width = w
     if not archis:
         return
     # données des graphiques : une ligne par cas, une colonne par architecture
-    for title, key, fmt in (("Tokens total moyens par run", "Tokens total", "#,##0"),
+    charts = 0
+    for title, key, fmt in (("Note qualité output moyenne (/10)", "Note qualité output (/10)", "0.0"),
+                            ("Note Gardien moyenne (/10)", "Note Gardien (/10)", "0.0"),
+                            ("Tokens total moyens par run", "Tokens total", "#,##0"),
                             ("Coût moyen par run si payant ($)", "Coût si payant ($)", "0.0000")):
         r += 1
         ws.cell(r, 1, title).font = st["bold"]
@@ -686,7 +726,8 @@ def _comparison(wb, data: dict, st) -> None:
         chart.add_data(Reference(ws, min_col=2, max_col=1 + len(archis), min_row=top, max_row=bottom), titles_from_data=True)
         chart.set_categories(Reference(ws, min_col=1, min_row=top + 1, max_row=bottom))
         chart.height, chart.width = 8, 16
-        ws.add_chart(chart, f"N{4 if key == 'Tokens total' else 22}")
+        ws.add_chart(chart, f"P{4 + 18 * charts}")
+        charts += 1
         r = bottom + 1
 
 
@@ -720,6 +761,13 @@ def _readme(wb, data: dict, st) -> None:
         ("Interventions humaines : décisions prises à une pause du Gardien. Questions répondues : réponses saisies. "
          "Alertes Gardien : alertes distinctes (hors informations). Tours Correcteur : corrections automatiques.", None),
         ("Tests : résultat de la dernière exécution de pytest sur le code généré (OK, échec, non atteints…).", None),
+        ("", None),
+        ("Notes d'évaluation (/10), attribuées par Claude après chaque run, avec le détail par critère", st["bold"]),
+        ("Note qualité output : " + " ; ".join(f"{c} ({p} pts)" for c, p in QUALITY_GRID) + ".", None),
+        ("Note Gardien (a-t-il bien fait son travail pendant ce run ?) : "
+         + " ; ".join(f"{c} ({p} pts)" for c, p in GUARDIAN_GRID) + ".", None),
+        ("Les notes sont un jugement argumenté (colonnes « Détail » et « Commentaire » de la feuille runs), appliqué "
+         "avec la même grille à tous les runs et à toutes les architectures.", st["italic"]),
         ("", None),
         ("Règles de calcul", st["bold"]),
         ("Seuls les runs comptés entrent dans la synthèse et la comparaison : par défaut les runs terminés. Pour écarter "
@@ -828,7 +876,21 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Remplit l'Excel des coûts à partir des relevés couts-<session>.jsonl")
     ap.add_argument("dossiers", nargs="*")
     ap.add_argument("--xlsx", default=None, help="Fichier Excel (sinon SDD_COSTS_XLSX)")
+    ap.add_argument("--evaluer", metavar="RELEVE", default=None,
+                    help="Noter un run : fichier couts-<session>.jsonl (ou son dossier), avec --qualite et --gardien")
+    ap.add_argument("--qualite", type=float, help="Note qualité de l'output, sur 10")
+    ap.add_argument("--gardien", type=float, help="Note du Gardien, sur 10")
+    ap.add_argument("--commentaire", default="")
+    ap.add_argument("--detail-qualite", default="")
+    ap.add_argument("--detail-gardien", default="")
     args = ap.parse_args()
+    if args.evaluer:
+        target = Path(args.evaluer)
+        found = [target] if target.is_file() else sorted(target.glob("couts-*.jsonl"))
+        if len(found) != 1 or args.qualite is None or args.gardien is None:
+            raise SystemExit("--evaluer : un seul relevé couts-<session>.jsonl, et --qualite / --gardien obligatoires")
+        evaluate(found[0], args.qualite, args.gardien, args.commentaire, args.detail_qualite, args.detail_gardien)
+        args.dossiers.append(str(found[0]))
     path = Path(args.xlsx).expanduser() if args.xlsx else xlsx_path()
     if path is None:
         raise SystemExit("Excel désactivé (SDD_COSTS_XLSX=0) : précisez --xlsx")

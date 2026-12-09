@@ -151,7 +151,7 @@ def test_excel_is_filled_and_updated_without_duplicates(tmp_path, monkeypatch):
     assert r["Coût si payant ($)"] == round(4000 / 1e6 * 9.0 + 800 / 1e6 * 3.75 + 15 / 1e6, 6)
     syn = [row for row in wb["Synthèse"].iter_rows(min_row=6, values_only=True) if row[0]]
     assert [(x[0], x[1], x[2]) for x in syn[:2]] == [("archi-0", "Autre", 1), ("archi-0", "Tous les cas", 1)]
-    assert syn[0][5] == 2 and syn[0][8] is None  # moyenne des appels, σ indéfini avec un seul run
+    assert syn[0][13] == 2 and syn[0][16] is None  # moyenne des appels, σ indéfini avec un seul run
     assert ("archi-1", "pas encore testée") in [(x[0], x[1]) for x in syn]
 
 
@@ -173,12 +173,25 @@ def test_several_runs_give_statistics_per_case(tmp_path, monkeypatch):
     wb = load_workbook(xlsx)
     syn = {(row[0], row[1]): row for row in wb["Synthèse"].iter_rows(min_row=6, values_only=True) if row[0]}
     cas1 = syn[("archi-0", "Cas 1 - PI Planning")]
-    assert cas1[2] == 2 and cas1[17:21] == (200, 100, 300, pytest.approx(141.421356, rel=1e-4))
+    assert cas1[2] == 2 and cas1[25:29] == (200, 100, 300, pytest.approx(141.421356, rel=1e-4))
     assert syn[("archi-0", "Tous les cas")][2] == 3
     runs = [dict(zip(costs.RUN_COLS, r)) for r in wb["archi-0 runs"].iter_rows(min_row=2, values_only=True)]
     assert [(r["Cas de test"], r["Run n°"]) for r in runs] == [
         ("Cas 1 - PI Planning", 1), ("Cas 1 - PI Planning", 2), ("Cas 2 - Congés payés", 1)]
     assert wb["Comparaison"]._charts
+
+    # notes de Claude : versées dans le relevé, reprises dans la feuille runs et moyennées dans la synthèse
+    costs.evaluate(costs.jsonl_of(tmp_path, "r0"), 6, 3, "ok", "2.5+0.5+1+2", "0.5+1.5+1+0")
+    costs.evaluate(costs.jsonl_of(tmp_path, "r1"), 8, 5)
+    costs.update_excel(xlsx, costs.jsonl_of(tmp_path, "r0"))
+    costs.update_excel(xlsx, costs.jsonl_of(tmp_path, "r1"))
+    wb = load_workbook(xlsx)
+    r = dict(zip(costs.RUN_COLS, next(wb["archi-0 runs"].iter_rows(min_row=2, values_only=True))))
+    assert (r["Note qualité output (/10)"], r["Note Gardien (/10)"], r["Détail note qualité"]) == (6, 3, "2.5+0.5+1+2")
+    syn = {(row[0], row[1]): row for row in wb["Synthèse"].iter_rows(min_row=6, values_only=True) if row[0]}
+    assert syn[("archi-0", "Cas 1 - PI Planning")][5:7] == (7, 6) and syn[("archi-0", "Cas 1 - PI Planning")][9] == 4
+    with pytest.raises(ValueError):
+        costs.evaluate(costs.jsonl_of(tmp_path, "r0"), 11, 3)
 
 
 def test_excel_disabled(tmp_path, monkeypatch):
