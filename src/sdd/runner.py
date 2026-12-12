@@ -36,28 +36,7 @@ NODE_TO_STEP = {
     "gate": "guardian",
     "corrector": "guardian",  # côté contrôle : le Correcteur travaille avec le Gardien
 }
-# Archi 1 (registre de faits) : clarify a lieu à la relecture du registre, avant specify ; pas de Gardien LLM.
-STEPS_ARCHI1: list[tuple[str, str]] = [
-    ("sources", "1. Constitution + brief"),
-    ("facts", "2. Registre de faits (+ clarify)"),
-    ("specify", "3. Specify"),
-    ("plan", "4. Plan"),
-    ("tasks", "5. Tasks"),
-    ("analyze", "6. Analyze"),
-    ("implement", "7. Implement"),
-    ("guardian", "👤 Relecture / pause"),
-]
-NODE_TO_STEP_ARCHI1 = {**NODE_TO_STEP, "sources": "sources", "extract_facts": "facts", "check_verbatim": "facts",
-                       "detect_conflicts": "facts"}
-
-
-def steps_for(archi: str) -> tuple[list[tuple[str, str]], dict[str, str]]:
-    """Étapes affichées et correspondance nœud → étape, selon l'architecture."""
-    return (STEPS_ARCHI1, NODE_TO_STEP_ARCHI1) if archi == "archi-1" else (STEPS, NODE_TO_STEP)
-
-
 STAGE_TITLES = {
-    "facts": "Registre de faits (conflits, questions)",
     "spec": "Spécification (specify + clarify)",
     "plan": "Plan technique",
     "analyze": "Tâches et analyse croisée spec ↔ plan ↔ tâches",
@@ -75,18 +54,6 @@ def summarize(node: str, update: dict[str, Any] | None) -> str:
     u = update or {}
     if node == "constitution":
         return f"{len(u.get('sources', []))} règle(s) de constitution découpée(s), sans LLM"
-    if node == "sources":
-        return f"{len(u.get('sources', []))} source(s) découpée(s) (constitution + brief), sans LLM"
-    if node == "extract_facts":
-        n = len((u.get("registry_raw") or {}).get("facts", []))
-        return f"{n} fait(s) proposé(s), {len(u.get('extract_errors', []))} citation(s) encore refusée(s)"
-    if node == "check_verbatim":
-        f = u.get("facts", [])
-        return (f"{len(f)} fait(s) gardé(s), {len(u.get('facts_refused', []))} refusé(s), "
-                f"{sum(1 for x in f if x.get('by') == 'couverture inverse')} repris mot pour mot")
-    if node == "detect_conflicts":
-        return (f"{len(u.get('conflicts', []))} conflit(s), {len(u.get('questions', []))} question(s)"
-                + (" : registre figé" if u.get("frozen") else " : relecture humaine"))
     if node == "specify":
         n = len(u.get("spec", {}).get("requirements", []))
         return f"{n} exigence(s), {len(u.get('spec_errors', []))} erreur(s) de validation restante(s)"
