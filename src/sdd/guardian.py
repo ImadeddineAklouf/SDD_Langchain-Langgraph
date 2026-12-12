@@ -30,7 +30,7 @@ from langgraph.graph import END, START, StateGraph
 from . import prompts
 from .llm import generate
 from .models import Alert, Implementation, Plan, SemanticReview, SourceStatement, Spec, TaskList
-from .validators import _norm, validate_implementation, validate_plan, validate_spec, validate_tasks
+from .validators import _norm, is_test_file, validate_implementation, validate_plan, validate_spec, validate_tasks
 
 STAGES = ["spec", "plan", "analyze", "impl", "verify"]
 # Ordre des nœuds producteurs : à la reprise, on relance le plus en amont des nœuds concernés.
@@ -202,6 +202,29 @@ def check_analyze(a: dict, require_tests: bool = False) -> list[dict]:
     return alerts + _all_open_question_alerts("analyze", a)
 
 
+def _fake_tests(code: str) -> list[str]:
+    """Fonctions de test qui ne vérifient rien : aucun assert (hors `assert True`), aucun pytest.raises."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+    fake = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+            real = False
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Assert) and not (isinstance(sub.test, ast.Constant) and sub.test.value):
+                    real = True
+                elif isinstance(sub, ast.Attribute) and sub.attr in ("raises", "expect"):
+                    real = True
+                elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and \
+                        sub.func.attr.startswith(("assert", "to_", "expect")):
+                    real = True
+            if not real:
+                fake.append(node.name)
+    return fake
+
+
 def check_impl(a: dict, require_tests: bool = False) -> list[dict]:
     tl = TaskList.model_validate(a["tasks"])
     impl = Implementation.model_validate(a["impl"])
@@ -216,6 +239,18 @@ def check_impl(a: dict, require_tests: bool = False) -> list[dict]:
     for fc in impl.files:
         if not fc.path.endswith(".py"):
             continue
+        if is_test_file(fc.path):
+            for name in _fake_tests(fc.content):
+                alerts.append(make_alert(
+                    "TEST_FACTICE", "blocking", "impl",
+                    f"{fc.path} : le test {name} ne vérifie rien (aucune assertion réelle). Un test doit appeler le "
+                    "code et vérifier le résultat attendu par la source.", [tid], "implement", key=f"{fc.path}|{name}"))
+            if re.search(r"""["']:memory:["']""", fc.content):
+                alerts.append(make_alert(
+                    "BASE_MEMOIRE_VIDE", "blocking", "impl",
+                    f"{fc.path} utilise une base SQLite « :memory: » : elle est vide à chaque nouvelle connexion, le "
+                    "code testé n'y verra pas les tables. Utiliser un fichier temporaire (fixture tmp_path).",
+                    [tid], "implement", key=f"{fc.path}|memory"))
         for mod in sorted(_imports(fc.content)):
             if mod in local or mod == "__future__":
                 continue

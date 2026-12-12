@@ -209,3 +209,34 @@ def test_semantic_guardian_reads_the_code_at_impl_and_sends_it_back_to_implement
     alerts = semantic_alerts(Auditor(), "impl", a, 0)
     assert "assert solde == 15.5" in seen["prompt"] and "CODE PRODUIT" in seen["prompt"]
     assert [(x["code"], x["severity"], x["redo"]) for x in alerts] == [("SEMANTIQUE_CONTRADICTION", "blocking", "implement")]
+
+
+def test_fake_tests_and_in_memory_sqlite_are_blocked():
+    from sdd.guardian import _fake_tests
+
+    code = ("import pytest\n"
+            "def test_S1_vide():\n    assert True\n"
+            "def test_S2_rien():\n    x = 1\n"
+            "def test_S3_vrai():\n    assert f() == 2\n"
+            "def test_S4_erreur():\n    with pytest.raises(ValueError):\n        f()\n")
+    assert _fake_tests(code) == ["test_S1_vide", "test_S2_rien"]
+
+
+def test_functional_requirement_covered_only_by_a_test_task_is_rejected():
+    from sdd.models import Plan, Spec, TaskList
+    from sdd.validators import validate_tasks
+    from test_pipeline import GOOD_PLAN, GOOD_SPEC, GOOD_TASKS
+
+    spec, plan = Spec.model_validate(GOOD_SPEC.model_dump()), Plan.model_validate(GOOD_PLAN.model_dump())
+    tasks = GOOD_TASKS.model_dump()
+    fr = next(r.id for r in spec.requirements if r.kind == "functional")
+    for t in tasks["tasks"]:  # l'exigence ne reste référencée que par une tâche de test
+        if fr in t["requirement_ids"] and len(t["requirement_ids"]) > 1:
+            t["requirement_ids"].remove(fr)
+    tasks["tasks"].append({**tasks["tasks"][0], "id": "T-099", "requirement_ids": [fr], "files": ["tests/test_x.py"],
+                           "depends_on": [], "acceptance_criteria": []})
+    for t in tasks["tasks"][:-1]:
+        if t["requirement_ids"] == [fr]:
+            t["requirement_ids"] = [r.id for r in spec.requirements if r.id != fr][:1]
+    errs = validate_tasks(TaskList.model_validate(tasks), plan, spec)
+    assert any(f"{fr} n'est réalisée par aucune tâche de code" in e for e in errs)

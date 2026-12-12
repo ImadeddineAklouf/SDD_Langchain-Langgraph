@@ -186,6 +186,14 @@ def validate_tasks(tasks: TaskList, plan: Plan, spec: Spec, require_tests: bool 
                 for t in tasks.tasks
             ):
                 errs.append(f"L'exigence fonctionnelle {r.id} n'a aucune tâche qui écrit un fichier de test (test_*.py).")
+    # une exigence fonctionnelle doit être RÉALISÉE par du code, pas seulement testée : sinon le code n'en
+    # contient aucune trace et seuls des tests (souvent factices) la mentionnent
+    for r in spec.requirements:
+        if r.kind == "functional" and any(r.id in t.requirement_ids for t in tasks.tasks) and not any(
+            r.id in t.requirement_ids and any(not is_test_file(f) for f in t.files) for t in tasks.tasks
+        ):
+            errs.append(f"L'exigence fonctionnelle {r.id} n'est réalisée par aucune tâche de code "
+                        "(seules des tâches de test la référencent).")
     if _has_cycle({t.id: t.depends_on for t in tasks.tasks}):
         errs.append("Les dépendances entre tâches forment un cycle.")
     return errs

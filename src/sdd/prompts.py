@@ -54,6 +54,8 @@ Rôle : chef de projet. Découpe le PLAN en tâches (T-xxx) atomiques.
 - `acceptance_criteria` : copie exacte de critères des exigences référencées, rien d'autre.
 - `files` : chemins relatifs que la tâche créera ou modifiera.
 - Si la constitution exige des tests, prévois pour chaque exigence fonctionnelle une tâche qui écrit un fichier tests/test_*.py.
+- Chaque exigence fonctionnelle (règles métier, scénarios) est AUSSI référencée par une tâche qui écrit le code qui la
+  réalise : une exigence que seules des tâches de test référencent ne sera jamais codée.
 - Aucune tâche sans lien avec une exigence (pas de « bonus », refactor, CI, docs non demandés).
 """
 
@@ -67,6 +69,10 @@ Rôle : développeur. Implémente UNIQUEMENT la TÂCHE fournie.
 - Tu n'inventes aucun nom de fichier de données, format, identifiant, bibliothèque ou
   option qui ne figure pas dans la tâche, les exigences, les choix techniques ou les retours humains.
   Le Gardien vérifie le code produit et met le workflow en pause à la moindre invention.
+- Un test appelle vraiment le code du projet et vérifie le résultat attendu par la source (jamais `assert True`
+  ni un test vide). Un test qui reprend un scénario utilise ses données et son résultat attendu, tels quels.
+- Base SQLite dans les tests : un fichier temporaire (fixture `tmp_path`), jamais « :memory: » (vide à chaque
+  nouvelle connexion).
 """
 
 FIX = GROUND_RULES + """
