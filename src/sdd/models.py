@@ -173,3 +173,5 @@ class GateDecision(Strict):
     answers: dict[str, str] = Field(default_factory=dict, description="Réponses aux questions ouvertes: {Q-001: '...'}")
     feedback: str = Field(default="", description="Correction demandée (devient une source F-xxx)")
     justification: str = Field(default="", description="Obligatoire pour accepter un risque")
+    remove_facts: list[str] = Field(default_factory=list,
+                                    description="Archi 1 : faits du registre à écarter (ex. conflit tranché)")

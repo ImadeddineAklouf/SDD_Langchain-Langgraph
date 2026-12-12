@@ -151,10 +151,13 @@ def run_meta(brief: str = "", mode: str = "") -> dict:
     lines = [ln.strip() for ln in brief.splitlines() if ln.strip()]
     # 1re phrase utile : on saute les titres Markdown (« ## Énoncé ») s'il y a du texte après
     first = next((ln for ln in lines if not ln.startswith("#")), lines[0].strip("# ") if lines else "")
+    a0 = archi() == "archi-0"  # archi 1 : ni Gardien LLM ni Correcteur (contrôles en code)
     return {"brief": first[:120], "case": detect_case(brief), "provider": llm.provider(), "model": llm.model_name(),
             "fallback": llm.fallback_label() or "(aucun)",
-            "guardian_model": (llm.guardian_name() if llm.guardian_semantic_enabled() else "(déterministe seul)"),
-            "corrector_model": (llm.corrector_name() if llm.corrector_enabled() else "(désactivé)"), "mode": mode}
+            "guardian_model": ((llm.guardian_name() if llm.guardian_semantic_enabled() else "(déterministe seul)")
+                               if a0 else "(aucun : contrôles en code)"),
+            "corrector_model": ((llm.corrector_name() if llm.corrector_enabled() else "(désactivé)")
+                                if a0 else "(aucun)"), "mode": mode}
 
 
 def begin(session: str, out_dir: str | Path, meta: dict | None = None) -> None:
@@ -362,6 +365,11 @@ def outcome(session: str, values: dict | None) -> None:
                "alerts": len(alerts), "corrector": sum(1 for e in audit if e.get("type") == "correcteur"),
                "requirements": len(spec.get("requirements") or []), "tasks": len(tasks.get("tasks") or []),
                "written": len(values.get("written") or []), "tests": tests, "tests_ok": ok, "tests_ko": ko}
+        if "facts" in values:  # archi 1 : registre de faits
+            facts = values.get("facts") or []
+            row |= {"facts": sum(1 for f in facts if f.get("status") == "actif"),
+                    "facts_removed": sum(1 for f in facts if f.get("status") != "actif"),
+                    "facts_refused": len(values.get("facts_refused") or [])}
         _append(folder, session, [row])
     except Exception:  # noqa: BLE001
         pass
@@ -409,7 +417,9 @@ RUN_COLS = ["Cas de test", "Run n°", "Compté dans la synthèse", "Début", "Fi
             "dont raisonnement", "Tokens total", "Durée LLM (s)", "Durée totale (s)", "Coût si payant ($)",
             "Coût réel offre gratuite ($)", "Interventions humaines", "Questions répondues", "Alertes Gardien",
             "Tours Correcteur", "Exigences (FR)", "Tâches", "Fichiers écrits", "Tests", "Tests réussis",
-            "Tests en échec", "Note qualité output (/10)", "Note Gardien (/10)", "Détail note qualité",
+            "Tests en échec", "Reprises (sortie rejetée par le validateur)", "Faits du registre (archi 1)",
+            "Faits refusés par check_verbatim (archi 1)", "Faits écartés par l'humain (archi 1)",
+            "Note qualité output (/10)", "Note Gardien (/10)", "Détail note qualité",
             "Détail note Gardien", "Commentaire d'évaluation", "Modèles utilisés", "Dernière mise à jour"]
 STEP_COLS = ["Cas de test", "Session", "Étape (nœud)", "Fournisseur", "Modèle", "Appels API", "Appels sans réponse",
              "Tokens entrée", "Tokens sortie", "dont raisonnement", "Tokens total", "Durée (s)", "Coût si payant ($)"]
@@ -501,6 +511,10 @@ def _session_rows(jsonl: str | Path) -> tuple[str, str, dict, list[dict], list[d
            "Alertes Gardien": o.get("alerts"), "Tours Correcteur": o.get("corrector"),
            "Exigences (FR)": o.get("requirements"), "Tâches": o.get("tasks"), "Fichiers écrits": o.get("written"),
            "Tests": o.get("tests", ""), "Tests réussis": o.get("tests_ok"), "Tests en échec": o.get("tests_ko"),
+           "Reprises (sortie rejetée par le validateur)": sum(1 for c in calls
+                                                               if c.get("status") == "rejetée par le validateur"),
+           "Faits du registre (archi 1)": o.get("facts"), "Faits refusés par check_verbatim (archi 1)":
+               o.get("facts_refused"), "Faits écartés par l'humain (archi 1)": o.get("facts_removed"),
            "Note qualité output (/10)": ev.get("quality"), "Note Gardien (/10)": ev.get("guardian"),
            "Détail note qualité": ev.get("quality_detail", ""), "Détail note Gardien": ev.get("guardian_detail", ""),
            "Commentaire d'évaluation": ev.get("comment", ""),

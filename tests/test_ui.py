@@ -56,7 +56,7 @@ def test_runner_reports_nodes_and_guardian_pauses(tmp_path):
     assert (tmp_path / "workspace/todo/cli.py").exists()
 
 
-def _app(tmp_path, monkeypatch, llm):
+def _app(tmp_path, monkeypatch, llm, archi="archi-0"):
     pytest.importorskip("streamlit")
     from streamlit.testing.v1 import AppTest
 
@@ -72,6 +72,7 @@ def _app(tmp_path, monkeypatch, llm):
     for v in ("SDD_PROVIDER", "SDD_MODEL", "SDD_GUARDIAN_MODEL", "SDD_GUARDIAN_SEMANTIC"):
         monkeypatch.delenv(v, raising=False)
     monkeypatch.setenv("GOOGLE_API_KEY", "test")
+    monkeypatch.setenv("SDD_ARCHI", archi)  # l'interface écrit SDD_ARCHI : restauré après le test
     # test hors ligne : le .env réel du poste (modèle, secours, clé Groq) ne doit pas être relu par l'application
     import dotenv
 
@@ -94,9 +95,9 @@ def test_streamlit_factory_mode_runs_without_pause(tmp_path, monkeypatch):
     at = _app(tmp_path, monkeypatch, scripted_llm())
     assert not at.exception
     # modèle choisi dans la liste réelle des modèles de la clé
-    assert at.selectbox[0].value == "gemini" and at.selectbox[1].value == "gemini-3.5-flash-lite"
-    assert at.selectbox[2].value == "(aucun)"
-    assert at.selectbox[3].value == "(même modèle)"  # modèle du Gardien
+    assert at.selectbox[0].value == "archi-0" and at.selectbox[1].value == "gemini" and at.selectbox[2].value == "gemini-3.5-flash-lite"
+    assert at.selectbox[3].value == "(aucun)"
+    assert at.selectbox[4].value == "(même modèle)"  # modèle du Gardien
     assert not at.sidebar.warning  # clé présente, modèle disponible : rien à signaler
     _start(at)
     assert not at.exception, at.exception
@@ -131,3 +132,40 @@ def test_streamlit_alert_inbox_blocks_then_resumes_with_answer(tmp_path, monkeyp
     assert "A-001" in (thread / "sources.json").read_text()
     audit = (thread / "audit.md").read_text()
     assert "accept_risk" in audit and "refusée" in audit and "answer" in audit
+
+
+def test_every_archi1_node_maps_to_a_step(tmp_path):
+    from sdd.archi1 import build_graph as build1
+    from sdd.runner import steps_for
+
+    steps, mapping = steps_for("archi-1")
+    nodes = set(build1(scripted_llm(), tmp_path).get_graph().nodes) - {"__start__", "__end__"}
+    assert nodes <= set(mapping)
+    assert {mapping[n] for n in nodes} == {k for k, _ in steps}
+
+
+def test_streamlit_archi1_review_registry_then_finish(tmp_path, monkeypatch):
+    from test_archi1 import BRIEF as B1, CONSTITUTION as C1, GOOD_REG, IMPL, PLAN, SPEC, TASKS
+
+    llm = FakeLLM({"FactRegistry": [GOOD_REG], "Spec": [SPEC], "Plan": [PLAN], "TaskList": [TASKS],
+                   "Implementation": [IMPL]})
+    at = _app(tmp_path, monkeypatch, llm, archi="archi-1")
+    assert not at.exception, at.exception
+    assert at.selectbox[0].value == "archi-1"
+    assert any(s.value.startswith("📒 Registre de faits") for s in at.sidebar.subheader)
+    next(c for c in at.checkbox if c.label.startswith("Exiger une tâche de test")).uncheck()
+    at.text_area[0].set_value(B1)
+    at.text_area[1].set_value(C1)
+    next(b for b in at.button if "Lancer" in b.label).click().run()
+    assert not at.exception, at.exception
+    assert any("Conflit brief ↔ constitution" in e.value for e in at.error)
+    assert llm.calls["Spec"] == 0  # rien n'est généré avant la relecture du registre
+    at.multiselect[0].select(next(o for o in at.multiselect[0].options if o.startswith("FAIT-005")))
+    next(t for t in at.text_input if t.label.startswith("QC-001")).set_value("La constitution prime : pas d'authentification.")
+    next(t for t in at.text_input if t.label.startswith("Q-001")).set_value("« Salle inconnue »")
+    next(b for b in at.button if "Répondre" in b.label).click().run()
+    assert not at.exception, at.exception
+    assert any("Workflow terminé" in s.value for s in at.success)
+    thread = next(Path(tmp_path).iterdir())
+    assert "écarté" in (thread / "registre.md").read_text()
+    assert "Salle inconnue" in (thread / "workspace/src/salles.py").read_text()

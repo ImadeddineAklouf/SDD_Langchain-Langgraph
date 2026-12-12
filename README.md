@@ -7,7 +7,51 @@ Le LLM **transforme** les entrées mais n'a jamais le droit d'**inventer**.
 📘 Le rapport complet (concepts, architecture, code, choix, exécution réelle) est dans
 [`docs/rapport-sdd-pipeline.pdf`](docs/rapport-sdd-pipeline.pdf).
 
-## Architecture « AI factory » : un producteur, un Gardien, un Correcteur
+## Deux architectures dans le même dépôt (`SDD_ARCHI`)
+
+| | `archi-0` (défaut) | `archi-1` |
+|---|---|---|
+| Idée | Producteur + **Gardien** (contrôles en code + LLM sémantique) + **Correcteur** + porte humaine | **Registre de faits** : une extraction unique, puis génération contrainte par identifiants |
+| Code | `src/sdd/graph.py`, `guardian.py`, `corrector.py` | `src/sdd/archi1/` |
+| Vérification | code + LLM vérificateur | **100 % code** (aucun LLM vérificateur, pas de Correcteur) |
+| Pauses humaines | à chaque alerte du Gardien | relecture du registre (conflits, questions), puis seulement en cas d'erreur persistante |
+
+Tout le reste est commun (modèles et secours, coûts et Excel, environnement de test, interface, CLI) : on compare
+les architectures à armes égales. Choix : `SDD_ARCHI=archi-1` dans `.env`, `sdd … --archi archi-1`, ou la liste
+« Architecture » de l'interface. Les coûts vont dans les feuilles `archi-1 …` de l'Excel.
+
+### Archi 1 : chaîne linéaire à registre de faits
+
+```
+sources ⚙ → extract_facts 🤖 → check_verbatim ⚙ → detect_conflicts ⚙ → (conflit / question ?) gate ⏸ 👤
+  → specify 🤖 → plan 🤖 → tasks 🤖 → analyze ⚙ → implement 🤖 (une tâche à la fois) → verify ⚙ ⇄ fix 🤖
+```
+
+1. **sources** : découpage de la constitution (`C-xxx`) et du brief (`B-xxx`) ; les phrases repliées sur
+   plusieurs lignes sont recollées et les délimiteurs de blocs ```` ``` ```` ignorés (l'archi 0 garde le
+   découpage historique pour rester comparable à ses runs déjà mesurés).
+2. **extract_facts** : un seul appel LLM produit les faits atomiques `FAIT-xxx` (préfixe distinct des retours
+   humains `F-xxx`), chacun avec sa source et une **citation mot pour mot**, et les questions bloquantes.
+3. **check_verbatim** (code) : une citation qui n'est pas une sous-chaîne de sa source, ou un énoncé qui ajoute
+   des termes, est **refusé** (reprise de l'extraction, `SDD_FACT_RETRIES`, défaut 2) ; **couverture inverse** :
+   toute phrase qu'aucun fait ne reprend devient un fait recopié mot pour mot.
+4. **detect_conflicts** (code) : chaque interdiction de la constitution (« Pas de… », « Aucun… », « Sans… ») est
+   comparée aux faits du brief (liste fermée de concepts : authentification ↔ « se connecte… mot de passe »,
+   e-mail, interface web, réseau, base de données, déploiement…). L'IA signale, l'humain tranche.
+5. **gate** ⏸ : l'humain répond aux questions (ses réponses deviennent des faits) et **écarte** les faits qui ne
+   s'appliquent pas (`remove_facts`) ; le registre est ensuite **figé**.
+6. **specify / plan / tasks** ne reçoivent que le registre (et l'artefact amont) : chaque exigence cite des
+   `FAIT-xxx` existants, **chaque fait est cité au moins une fois**, tout texte entre guillemets est recopié
+   d'un fait ; plan et tâches ne référencent que des identifiants existants.
+7. **implement** : en plus des contrôles de code de l'archi 0 (dépendances, fichiers de données, tests factices,
+   SQLite « :memory: »), **tout message affiché** (`print`, exception levée, `detail=`…) doit être un message du
+   registre ou n'être fait que de mots des faits. Toute erreur est renvoyée au modèle (reprise bornée), puis à
+   l'humain si elle persiste.
+
+Compteurs propres versés dans l'Excel : faits du registre, faits refusés par `check_verbatim`, faits écartés par
+l'humain, et pour toutes les architectures les reprises (sorties rejetées par le validateur).
+
+## Archi 0 : « AI factory », un producteur, un Gardien, un Correcteur
 
 D'un côté, le **graphe SDD** produit (spec, plan, tâches, code). De l'autre, le **Gardien**, un graphe LangGraph
 compilé à part, vérifie après **chaque** étape la cohérence brief ↔ spec ↔ plan ↔ tâches ↔ code. Au moindre
@@ -106,6 +150,9 @@ sdd examples/brief.md --constitution examples/constitution.md --require-tests
 sdd examples/brief.md --supervised      # pause à chaque étape, pas seulement sur alerte
 sdd examples/brief.md --no-semantic     # Gardien 100 % déterministe (aucun appel LLM de contrôle)
 sdd examples/brief.md --provider groq   # changer de fournisseur ponctuellement
+sdd examples/brief.md --archi archi-1   # architecture 1 : registre de faits
+# archi 1 en non interactif : écarter un fait à la relecture du registre
+sdd x --thread <session> --batch --decision '{"action": "answer", "answers": {"QC-001": "..."}, "remove_facts": ["FAIT-005"]}'
 python -m pytest                  # tests hors ligne avec un faux LLM (dont les briefs piégés du Gardien)
 ```
 

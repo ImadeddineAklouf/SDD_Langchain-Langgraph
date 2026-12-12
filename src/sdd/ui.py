@@ -20,7 +20,7 @@ from pathlib import Path
 
 ROOT_OUT = Path(os.getenv("SDD_UI_OUT", "out/ui"))
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
-ARTIFACTS = ["alerts.md", "audit.md", "spec.md", "plan.md", "tasks.md", "analyze.md", "verify.md", "sources.json"]
+ARTIFACTS = ["alerts.md", "audit.md", "registre.md", "spec.md", "plan.md", "tasks.md", "analyze.md", "verify.md", "sources.json"]
 
 
 def launch() -> None:
@@ -52,20 +52,22 @@ def _graph(thread: str, max_retries: int, require_tests: bool, factory: bool):
     def build(thread: str, max_retries: int, require_tests: bool, factory: bool, _llm_key: tuple):
         from langgraph.checkpoint.sqlite import SqliteSaver
 
-        from sdd.graph import SUPERVISED, build_graph
+        from sdd import archis
         from sdd.llm import corrector_rounds, get_corrector_llm, get_fallback_llm, get_guardian_llm, get_llm
 
         out = ROOT_OUT / thread
         out.mkdir(parents=True, exist_ok=True)
         saver = SqliteSaver(sqlite3.connect(out / "checkpoints.db", check_same_thread=False))
-        return build_graph(get_llm(), out, max_retries, checkpointer=saver, require_tests=require_tests,
-                           fallback_llm=get_fallback_llm(), guardian_llm=get_guardian_llm(),
-                           checkpoints=() if factory else SUPERVISED,
-                           corrector_llm=get_corrector_llm(), max_corrections=corrector_rounds())
+        a0 = archis.uses_guardian()  # archi 1 : ni Gardien LLM ni Correcteur
+        return archis.build_graph(get_llm(), out, max_retries, checkpointer=saver, require_tests=require_tests,
+                                  fallback_llm=get_fallback_llm(), guardian_llm=get_guardian_llm() if a0 else None,
+                                  checkpoints=() if factory else archis.supervised(),
+                                  corrector_llm=get_corrector_llm() if a0 else None,
+                                  max_corrections=corrector_rounds())
 
-    # le graphe est reconstruit si l'on change de fournisseur, de modèle ou de réglage du Gardien
-    key = (provider(), model_name(), fallback_label(), guardian_name(), guardian_semantic_enabled(),
-           corrector_enabled(), corrector_name(), corrector_rounds())
+    # le graphe est reconstruit si l'on change d'architecture, de fournisseur, de modèle ou de réglage du Gardien
+    key = (os.getenv("SDD_ARCHI", "archi-0"), provider(), model_name(), fallback_label(), guardian_name(),
+           guardian_semantic_enabled(), corrector_enabled(), corrector_name(), corrector_rounds())
     return build(thread, max_retries, require_tests, factory, key)
 
 
@@ -118,7 +120,7 @@ def render() -> None:
 
     from langgraph.types import Command
 
-    from sdd.runner import NODE_TO_STEP, STAGE_TITLES, STEPS, advance, current_pending, summarize
+    from sdd.runner import STAGE_TITLES, advance, current_pending, steps_for, summarize
 
     st.cache_resource(load_dotenv)()  # une seule fois par processus : les choix de la barre latérale priment ensuite
     from sdd.llm import setup_logging
@@ -153,6 +155,15 @@ def render() -> None:
     # ------------------------------ barre latérale ------------------------------
     with st.sidebar:
         st.header("Configuration")
+        from sdd.archis import ARCHIS
+
+        arch_cur = os.getenv("SDD_ARCHI", "archi-0") if os.getenv("SDD_ARCHI", "archi-0") in ARCHIS else "archi-0"
+        arch = st.selectbox("Architecture", list(ARCHIS), index=list(ARCHIS).index(arch_cur),
+                            format_func=lambda a: f"{a} : {ARCHIS[a]}", disabled=bool(ss.get("thread")),
+                            help="Même dépôt, mêmes modèles et mêmes cas de test : seule l'architecture change. "
+                                 "Les coûts vont dans les feuilles de cette architecture de l'Excel.")
+        os.environ["SDD_ARCHI"] = arch
+        a1 = arch == "archi-1"
         from sdd.llm import API_KEYS, DEFAULTS, PROVIDERS, fallback_label, gemini_models, ollama_models, provider
 
         prov = st.selectbox("Fournisseur", PROVIDERS, index=PROVIDERS.index(provider()) if provider() in PROVIDERS else 0,
@@ -205,40 +216,47 @@ def render() -> None:
         max_retries = st.number_input("Corrections automatiques par étape", 0, 6, 3)
         require_tests = st.checkbox("Exiger une tâche de test par exigence fonctionnelle", value=True)
         st.divider()
-        st.subheader("🛡️ Gardien")
-        factory = st.checkbox("Mode usine : pause uniquement sur alerte du Gardien", value=True,
-                              help="Décoché (mode supervisé) : pause aussi à la fin de chaque étape.")
-        semantic = st.checkbox("Contrôle sémantique par LLM (en plus des contrôles déterministes)", value=True,
-                               help="Le LLM du Gardien ne peut que lever des alertes, jamais valider.")
-        os.environ["SDD_GUARDIAN_SEMANTIC"] = "1" if semantic else "0"
-        if semantic:
-            g_opts = ["(même modèle)"] + [m for m in (available or []) if m != model]
-            g_cur = os.getenv("SDD_GUARDIAN_MODEL") or "(même modèle)"
-            if available:
-                g_model = st.selectbox("Modèle du Gardien (idéalement différent du producteur)", g_opts,
-                                       index=g_opts.index(g_cur) if g_cur in g_opts else 0)
-            else:  # liste indisponible : champ texte, sinon un ancien choix resterait actif sans être visible
-                g_model = st.text_input("Modèle du Gardien (vide = même modèle)",
-                                        value="" if g_cur == "(même modèle)" else g_cur).strip() or "(même modèle)"
-            os.environ["SDD_GUARDIAN_MODEL"] = "" if g_model == "(même modèle)" else g_model
-        st.divider()
-        st.subheader("🩹 Correcteur")
-        corr = st.checkbox("Corriger automatiquement ce que le Gardien refuse (avant de vous solliciter)", value=True,
-                           help="3e agent : il propose des corrections ciblées (patchs) ; chacune est revalidée par "
-                                "le code et n'est gardée que si elle réduit les erreurs. Les questions restent à vous.")
-        os.environ["SDD_CORRECTOR"] = "1" if corr else "0"
-        if corr:
-            c_opts = ["(même modèle)"] + [m for m in (available or []) if m != model]
-            c_cur = os.getenv("SDD_CORRECTOR_MODEL") or "(même modèle)"
-            if available:
-                c_model = st.selectbox("Modèle du Correcteur", c_opts,
-                                       index=c_opts.index(c_cur) if c_cur in c_opts else 0)
-            else:
-                c_model = st.text_input("Modèle du Correcteur (vide = même modèle)",
-                                        value="" if c_cur == "(même modèle)" else c_cur).strip() or "(même modèle)"
-            os.environ["SDD_CORRECTOR_MODEL"] = "" if c_model == "(même modèle)" else c_model
-            os.environ["SDD_CORRECTOR_ROUNDS"] = str(st.number_input("Tours du Correcteur avant de vous solliciter",
-                                                                      1, 5, int(os.getenv("SDD_CORRECTOR_ROUNDS", "2"))))
+        if a1:
+            st.subheader("📒 Registre de faits")
+            factory = st.checkbox("Pause seulement sur conflit, question ou erreur persistante", value=True,
+                                  help="Décoché (mode supervisé) : relecture du registre et pause à chaque étape.")
+            st.caption("Archi 1 : aucun LLM vérificateur ni Correcteur, toute la vérification est du code.")
+        else:
+            st.subheader("🛡️ Gardien")
+            factory = st.checkbox("Mode usine : pause uniquement sur alerte du Gardien", value=True,
+                                  help="Décoché (mode supervisé) : pause aussi à la fin de chaque étape.")
+        if not a1:
+            semantic = st.checkbox("Contrôle sémantique par LLM (en plus des contrôles déterministes)", value=True,
+                                   help="Le LLM du Gardien ne peut que lever des alertes, jamais valider.")
+            os.environ["SDD_GUARDIAN_SEMANTIC"] = "1" if semantic else "0"
+            if semantic:
+                g_opts = ["(même modèle)"] + [m for m in (available or []) if m != model]
+                g_cur = os.getenv("SDD_GUARDIAN_MODEL") or "(même modèle)"
+                if available:
+                    g_model = st.selectbox("Modèle du Gardien (idéalement différent du producteur)", g_opts,
+                                           index=g_opts.index(g_cur) if g_cur in g_opts else 0)
+                else:  # liste indisponible : champ texte, sinon un ancien choix resterait actif sans être visible
+                    g_model = st.text_input("Modèle du Gardien (vide = même modèle)",
+                                            value="" if g_cur == "(même modèle)" else g_cur).strip() or "(même modèle)"
+                os.environ["SDD_GUARDIAN_MODEL"] = "" if g_model == "(même modèle)" else g_model
+            st.divider()
+            st.subheader("🩹 Correcteur")
+            corr = st.checkbox("Corriger automatiquement ce que le Gardien refuse (avant de vous solliciter)", value=True,
+                               help="3e agent : il propose des corrections ciblées (patchs) ; chacune est revalidée par "
+                                    "le code et n'est gardée que si elle réduit les erreurs. Les questions restent à vous.")
+            os.environ["SDD_CORRECTOR"] = "1" if corr else "0"
+            if corr:
+                c_opts = ["(même modèle)"] + [m for m in (available or []) if m != model]
+                c_cur = os.getenv("SDD_CORRECTOR_MODEL") or "(même modèle)"
+                if available:
+                    c_model = st.selectbox("Modèle du Correcteur", c_opts,
+                                           index=c_opts.index(c_cur) if c_cur in c_opts else 0)
+                else:
+                    c_model = st.text_input("Modèle du Correcteur (vide = même modèle)",
+                                            value="" if c_cur == "(même modèle)" else c_cur).strip() or "(même modèle)"
+                os.environ["SDD_CORRECTOR_MODEL"] = "" if c_model == "(même modèle)" else c_model
+                os.environ["SDD_CORRECTOR_ROUNDS"] = str(st.number_input("Tours du Correcteur avant de vous solliciter",
+                                                                          1, 5, int(os.getenv("SDD_CORRECTOR_ROUNDS", "2"))))
         st.divider()
         from sdd.costs import archi, xlsx_path
 
@@ -276,6 +294,7 @@ def render() -> None:
 
     def draw_steps(running: bool = False) -> None:
         """Rangée des étapes, redessinée à chaque nœud terminé : elle avance en direct pendant un run."""
+        STEPS, NODE_TO_STEP = steps_for(os.getenv("SDD_ARCHI", "archi-0"))
         reached = {NODE_TO_STEP.get(n) for n, _ in ss.log}
         current = NODE_TO_STEP.get(ss.log[-1][0]) if ss.log else None
         if running:
@@ -391,6 +410,9 @@ def render() -> None:
             with st.expander(f"Informations du Gardien ({len(p['info'])})"):
                 for a in p["info"]:
                     st.info(("Risque déjà accepté : " if a.get("accepted") else "") + f"**{a['code']}** {a['message']}")
+        if p.get("conflicts"):
+            for c in p["conflicts"]:
+                st.error("Conflit brief ↔ constitution : " + c["message"], icon="⛔")
         if p.get("file") and Path(p["file"]).exists():
             with st.expander(f"Artefact : {Path(p['file']).name}", expanded=p["kind"] != "alert"):
                 st.markdown(Path(p["file"]).read_text(encoding="utf-8"))
@@ -410,6 +432,12 @@ def render() -> None:
                             "et le workflow reprend à l'étape concernée.")
             for q in qs:
                 answers[q["id"]] = st.text_input(f"{q['id']} — {q['question']}")
+            remove: list[str] = []
+            if p.get("archi") == "archi-1" and p.get("facts"):
+                labels = {f"{f['id']} ({f['source_id']}) {f['statement'][:90]}": f["id"] for f in p["facts"]}
+                remove = [labels[k] for k in st.multiselect(
+                    "Faits à écarter du registre (conflit tranché, fait hors sujet) : ils ne seront plus utilisés",
+                    list(labels))]
             feedback = st.text_area("Correction (devient une source F-xxx, puis l'étape fautive est relancée)")
             justification = st.text_area("Justification (obligatoire pour accepter le risque, tracée dans l'audit)")
             cols = st.columns(5)
@@ -422,13 +450,14 @@ def render() -> None:
         filled = {k: v.strip() for k, v in answers.items() if v.strip()}
         decision = None
         if b_answer:
-            decision = {"action": "answer", "answers": filled, "feedback": feedback}
+            decision = {"action": "answer", "answers": filled, "feedback": feedback, "remove_facts": remove}
         elif b_correct:
-            decision = {"action": "correct", "answers": filled, "feedback": feedback}
+            decision = {"action": "correct", "answers": filled, "feedback": feedback, "remove_facts": remove}
         elif b_accept:
-            decision = {"action": "accept_risk", "answers": filled, "justification": justification}
+            decision = {"action": "accept_risk", "answers": filled, "justification": justification,
+                        "remove_facts": remove}
         elif b_continue:
-            decision = {"action": "continue", "answers": filled}
+            decision = {"action": "continue", "answers": filled, "remove_facts": remove}
         elif b_abort:
             decision = {"action": "abort"}
         if decision:  # la validation (justification, réponses…) est faite par le graphe, pas par l'UI
